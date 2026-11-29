@@ -87,7 +87,9 @@ CREATE TABLE IF NOT EXISTS users (
     approved_by      UUID REFERENCES users(id),
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     initial_grant    BIGINT NOT NULL DEFAULT 10000 CHECK (initial_grant >= 0),
-    auto_register    BOOLEAN NOT NULL DEFAULT TRUE
+    auto_register    BOOLEAN NOT NULL DEFAULT TRUE,
+    -- House bot accounts that top rounds up to MIN_PLAYERS_PER_ROUND; they cannot log in (no password)
+    is_bot           BOOLEAN NOT NULL DEFAULT FALSE
 );
 
 -- 3. Active HTTP Cookie Sessions
@@ -143,7 +145,8 @@ CREATE TABLE IF NOT EXISTS rounds (
                             CHECK (status IN ('QUEUED', 'BETTING_OPEN', 'SETTLING', 'COMPLETED', 'CANCELLED')),
     betting_opens_at        TIMESTAMPTZ NOT NULL,
     betting_closes_at       TIMESTAMPTZ NOT NULL,
-    registered_count        INT NOT NULL DEFAULT 0,
+    registered_count        INT NOT NULL DEFAULT 0,  -- all players incl. bots (the M in the verse cap)
+    bot_count               INT NOT NULL DEFAULT 0,  -- bots never take a real player's place under max_registered_players
     max_verses_per_player   INT,
     total_pot               BIGINT NOT NULL DEFAULT 0,
     payout_formula_version  VARCHAR(16) NOT NULL DEFAULT 'v1',
@@ -170,9 +173,10 @@ CREATE TABLE IF NOT EXISTS round_registrations (
     user_id           UUID NOT NULL REFERENCES users(id),
     submission_count  SMALLINT NOT NULL DEFAULT 0 CHECK (submission_count BETWEEN 0 AND 2),
     -- MANUAL: joined in-round; PRIORITY: turned away from a full round, queued for the next;
-    -- SLIP: registered at round start via a saved queued slip; AUTO: users.auto_register
+    -- SLIP: registered at round start via a saved queued slip; AUTO: users.auto_register;
+    -- BOT: house bot added at round start to reach the minimum player count
     source            VARCHAR(10) NOT NULL DEFAULT 'MANUAL'
-                      CHECK (source IN ('MANUAL', 'PRIORITY', 'AUTO', 'SLIP')),
+                      CHECK (source IN ('MANUAL', 'PRIORITY', 'AUTO', 'SLIP', 'BOT')),
     registered_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_submitted_at TIMESTAMPTZ,
     PRIMARY KEY (round_id, user_id)
@@ -252,7 +256,8 @@ CREATE TABLE IF NOT EXISTS wallet_ledger (
                        'ROUND_WINNING',
                        'ROUND_NO_WINNER_REFUND',
                        'JACKPOT_WINNING',
-                       'ADMIN_ADJUSTMENT'
+                       'ADMIN_ADJUSTMENT',
+                       'BOT_TOP_UP'
                    )),
     amount         BIGINT NOT NULL,
     balance_after  BIGINT NOT NULL,
@@ -267,7 +272,7 @@ CREATE TABLE IF NOT EXISTS jackpot_ledger (
     round_id       INT REFERENCES rounds(id),
     user_id        UUID REFERENCES users(id),
     entry_type     VARCHAR(24) NOT NULL
-                   CHECK (entry_type IN ('ROUND_DUST', 'JACKPOT_PAYOUT', 'ADMIN_ADJUSTMENT')),
+                   CHECK (entry_type IN ('ROUND_DUST', 'JACKPOT_PAYOUT', 'ADMIN_ADJUSTMENT', 'BOT_WINNINGS')),
     amount         BIGINT NOT NULL,
     balance_after  BIGINT NOT NULL,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()

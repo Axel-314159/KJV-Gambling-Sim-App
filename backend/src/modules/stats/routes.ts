@@ -88,7 +88,15 @@ export async function statsRoutes(app: FastifyInstance) {
   app.get('/api/stats/weekly', { preHandler: requireActivePlayer }, async () => {
     const { rows: summary } = await pool.query(
       `SELECT COUNT(*)::int AS "totalRoundsSettled",
-              COALESCE(SUM(total_pot), 0) AS "totalGerahsWagered",
+              -- Real players' stakes only (house bots excluded from stats)
+              COALESCE((
+                SELECT SUM(b.stake)
+                FROM bets b
+                JOIN rounds br ON br.id = b.round_id
+                JOIN users bu ON bu.id = b.user_id
+                WHERE br.status = 'COMPLETED' AND br.round_date >= CURRENT_DATE - INTERVAL '7 days'
+                  AND bu.is_bot = FALSE
+              ), 0) AS "totalGerahsWagered",
               COALESCE(MIN(round_date)::text, CURRENT_DATE::text) AS "weekStartDate",
               COALESCE(MAX(round_date)::text, CURRENT_DATE::text) AS "weekEndDate"
        FROM rounds
@@ -103,6 +111,7 @@ export async function statsRoutes(app: FastifyInstance) {
        JOIN rounds r ON r.id = b.round_id
        JOIN users u ON u.id = b.user_id
        WHERE r.status = 'COMPLETED' AND r.round_date >= CURRENT_DATE - INTERVAL '7 days' AND b.outcome = 'WON'
+         AND u.is_bot = FALSE
        GROUP BY u.id, u.username
        ORDER BY "netGerahsWon" DESC LIMIT 10`
     );
@@ -112,7 +121,9 @@ export async function statsRoutes(app: FastifyInstance) {
        FROM bets b
        JOIN rounds r ON r.id = b.round_id
        JOIN kjv_verses v ON v.verse_id = b.start_verse_id
+       JOIN users u ON u.id = b.user_id
        WHERE r.status = 'COMPLETED' AND r.round_date >= CURRENT_DATE - INTERVAL '7 days' AND b.outcome = 'COLLIDED'
+         AND u.is_bot = FALSE
        GROUP BY v.book_name
        ORDER BY "collisionCount" DESC LIMIT 10`
     );

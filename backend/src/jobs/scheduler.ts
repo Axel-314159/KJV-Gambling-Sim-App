@@ -10,6 +10,7 @@ import {
   roundEndFor,
 } from '../config/time.js';
 import { settleRound, registerPlayersAtRoundStart } from '../modules/settlement/engine.js';
+import { fillRoundWithBots, placeBotBets } from '../modules/bots/bots.js';
 import {
   ELIGIBLE_USER_SQL,
   SlipError,
@@ -245,8 +246,8 @@ async function activateQueuedSlip(
 
 /**
  * Starts the QUEUED round whose window contains now: registers players by priority tier,
- * fixes the verse cap from the starting player count, and activates saved slips
- * (debiting stakes). All in one transaction, so there is no separate registration phase.
+ * tops up to MIN_PLAYERS_PER_ROUND with house bots, fixes the verse cap from the starting player
+ * count (bots included), activates saved slips (debiting stakes), then places the bots' slips. All in one transaction, so there is no separate registration phase.
  */
 export async function activateDueRound(): Promise<void> {
   await withTransaction(async (tx) => {
@@ -257,7 +258,7 @@ export async function activateDueRound(): Promise<void> {
 
     const { rows: roundRows } = await tx.query(
       `SELECT id, max_registered_players, min_stake_per_verse, min_segment_length,
-              max_segment_length, min_segments, max_segments
+              max_segment_length, min_segments, max_segments, start_book, end_book
        FROM rounds
        WHERE status = 'QUEUED' AND betting_opens_at <= NOW() AND betting_closes_at > NOW()
        ORDER BY betting_opens_at ASC
@@ -274,6 +275,9 @@ export async function activateDueRound(): Promise<void> {
       minSegmentLength: Number(round.min_segment_length),
       minSegments: Number(round.min_segments),
     });
+
+    // Top up to MIN_PLAYERS_PER_ROUND with house bots (outside the real-player limit)
+    const botIds = await fillRoundWithBots(tx, round.id);
 
     const totalRegisteredM = await refreshRegisteredCount(tx, round.id);
     const cap = computeMaxVersesPerPlayer(totalRegisteredM, round.min_segment_length);
@@ -313,8 +317,20 @@ export async function activateDueRound(): Promise<void> {
       else activated++;
     }
 
+    const botsBetting = await placeBotBets(tx, round, cap, botIds);
+
     console.info(
-      { roundId: round.id, totalRegisteredM, slipRegistered, autoRegistered, cap, activated, rejected },
+      {
+        roundId: round.id,
+        totalRegisteredM,
+        slipRegistered,
+        autoRegistered,
+        bots: botIds.length,
+        botsBetting,
+        cap,
+        activated,
+        rejected,
+      },
       'Round started'
     );
   });

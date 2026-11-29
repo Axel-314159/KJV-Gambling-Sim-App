@@ -37,7 +37,10 @@ export interface ActiveRoundState {
     status: RoundStatus;
     bettingOpensAt: string;
     bettingClosesAt: string;
+    /** All players incl. house bots (the M in the verse budget). */
     registeredCount: number;
+    /** House bots added at round start to reach 20 players; they don't count against the limit. */
+    botCount: number;
     maxVersesPerPlayer: number | null;
     totalPot: number;
     isFull: boolean;

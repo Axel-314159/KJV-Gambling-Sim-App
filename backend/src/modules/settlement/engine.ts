@@ -15,6 +15,7 @@ export interface RawBet {
   end_verse_id: number;
   verse_length: number;
   stake: number;
+  is_bot?: boolean;
 }
 
 
@@ -218,9 +219,10 @@ export async function settleRound(roundId: number) {
     await tx.query(`UPDATE rounds SET status = 'SETTLING' WHERE id = $1`, [roundId]);
 
     const { rows: bets } = await tx.query<RawBet>(
-      `SELECT id, user_id, start_verse_id, end_verse_id, verse_length, stake
-       FROM bets WHERE round_id = $1
-       ORDER BY start_verse_id ASC, end_verse_id DESC`,
+      `SELECT b.id, b.user_id, b.start_verse_id, b.end_verse_id, b.verse_length, b.stake, u.is_bot
+       FROM bets b JOIN users u ON u.id = b.user_id
+       WHERE b.round_id = $1
+       ORDER BY b.start_verse_id ASC, b.end_verse_id DESC`,
       [roundId]
     );
 
@@ -252,8 +254,10 @@ export async function settleRound(roundId: number) {
     const jackpotStartId = Number(jackpotVerseIds[0]?.jackpot_start_verse_id ?? -1);
     const jackpotEndId = Number(jackpotVerseIds[0]?.jackpot_end_verse_id ?? -1);
     
+    // House bots can't win the jackpot (their winnings already flow into it)
     for (const winner of winners) {
       if (
+        !winner.is_bot &&
         winner.start_verse_id <= jackpotEndId && 
         winner.start_verse_id >= jackpotStartId &&
         winner.end_verse_id >= jackpotStartId &&
@@ -336,10 +340,27 @@ export async function settleRound(roundId: number) {
       );
     }
     
-    // distribute payouts to winners 
+    // distribute payouts to winners; house bot winnings go to the running jackpot instead of a wallet
     for (const alloc of allocations) {
       const payoutNum = Number(alloc.payout);
       await tx.query(`UPDATE bets SET outcome = 'WON', payout = $1 WHERE id = $2`, [payoutNum, alloc.bet.id]);
+
+      if (alloc.bet.is_bot) {
+        if (payoutNum > 0) {
+          const { rows: jpRows } = await tx.query(
+            `UPDATE game_config SET jackpot_balance = jackpot_balance + $1, updated_at = NOW()
+             WHERE id = 1 RETURNING jackpot_balance`,
+            [payoutNum]
+          );
+          await tx.query(
+            `INSERT INTO jackpot_ledger (round_id, user_id, entry_type, amount, balance_after)
+             VALUES ($1, $2, 'BOT_WINNINGS', $3, $4)`,
+            [roundId, alloc.bet.user_id, payoutNum, Number(jpRows[0].jackpot_balance)]
+          );
+        }
+        continue;
+      }
+
       const { rows: uRows } = await tx.query(
         `UPDATE users SET wallet_balance = wallet_balance + $1 WHERE id = $2 RETURNING wallet_balance`,
         [payoutNum, alloc.bet.user_id]

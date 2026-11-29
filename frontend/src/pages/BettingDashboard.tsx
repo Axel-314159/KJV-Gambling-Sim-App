@@ -424,10 +424,14 @@ export function BettingDashboard({ user }: { user: UserProfile }) {
           <p className="text-sm text-slate-400 mt-1">
             Players:{' '}
             <strong className="text-slate-200">
-              {isQueuedMode ? selectedQueued.registeredCount : round.registeredCount}
+              {isQueuedMode ? selectedQueued.registeredCount : round.registeredCount - round.botCount}
               {rules.maxRegisteredPlayers !== null ? ` / ${rules.maxRegisteredPlayers}` : ''}
             </strong>
-            {isQueuedMode && <span className="text-slate-500"> (priority places so far)</span>}
+            {isQueuedMode ? (
+              <span className="text-slate-500"> (priority places so far; house bots fill to 20 at start)</span>
+            ) : (
+              round.botCount > 0 && <span className="text-slate-500"> + {round.botCount} house bots</span>
+            )}
             {' '}• Verse Budget:{' '}
             <strong className="text-amber-300">
               {verseCap !== null ? `${verseCap} verses` : `set at start (max ${MAX_POSSIBLE_VERSE_BUDGET})`}

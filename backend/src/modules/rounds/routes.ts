@@ -39,8 +39,12 @@ function sendSlipError(reply: FastifyReply, err: unknown) {
   throw err;
 }
 
-function isRoundFull(round: { registered_count: number; max_registered_players: number | null }) {
-  return round.max_registered_players !== null && round.registered_count >= round.max_registered_players;
+/** The player limit caps real players only; house bots (bot_count) sit outside it. */
+function isRoundFull(round: { registered_count: number; bot_count: number; max_registered_players: number | null }) {
+  return (
+    round.max_registered_players !== null &&
+    round.registered_count - (round.bot_count ?? 0) >= round.max_registered_players
+  );
 }
 
 async function refreshRegisteredCount(tx: PoolClient, roundId: number) {
@@ -69,7 +73,7 @@ export async function roundRoutes(app: FastifyInstance) {
 
     const { rows: roundRows } = await pool.query(
       `SELECT id, round_date, status, betting_opens_at, betting_closes_at, registered_count,
-              max_verses_per_player, total_pot, ${ROUND_RULE_COLUMNS}
+              max_verses_per_player, total_pot, bot_count, ${ROUND_RULE_COLUMNS}
        FROM rounds
        WHERE status IN ('BETTING_OPEN', 'SETTLING')
        ORDER BY betting_opens_at DESC LIMIT 1`
@@ -123,6 +127,7 @@ export async function roundRoutes(app: FastifyInstance) {
         bettingOpensAt: new Date(r.betting_opens_at).toISOString(),
         bettingClosesAt: new Date(r.betting_closes_at).toISOString(),
         registeredCount: r.registered_count,
+        botCount: r.bot_count,
         maxVersesPerPlayer: r.max_verses_per_player,
         totalPot: r.total_pot,
         isFull,
@@ -280,7 +285,7 @@ export async function roundRoutes(app: FastifyInstance) {
     try {
       await withTransaction(async (tx) => {
         const { rows } = await tx.query(
-          `SELECT id, registered_count, max_registered_players
+          `SELECT id, registered_count, bot_count, max_registered_players
            FROM rounds
            WHERE status = 'BETTING_OPEN' AND betting_closes_at > NOW()
            ORDER BY betting_opens_at DESC LIMIT 1
@@ -331,7 +336,7 @@ export async function roundRoutes(app: FastifyInstance) {
     try {
       await withTransaction(async (tx) => {
         const { rows: currentRows } = await tx.query(
-          `SELECT id, registered_count, max_registered_players
+          `SELECT id, registered_count, bot_count, max_registered_players
            FROM rounds WHERE status = 'BETTING_OPEN'
            ORDER BY betting_opens_at DESC LIMIT 1`
         );
@@ -352,7 +357,7 @@ export async function roundRoutes(app: FastifyInstance) {
         }
 
         const { rows: nextRows } = await tx.query(
-          `SELECT id, registered_count, max_registered_players
+          `SELECT id, registered_count, bot_count, max_registered_players
            FROM rounds WHERE status = 'QUEUED'
            ORDER BY betting_opens_at ASC LIMIT 1
            FOR UPDATE`

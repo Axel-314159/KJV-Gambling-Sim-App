@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { BOT_USERNAME_PREFIX } from '../bots/bots.js';
 import { hash, verify } from '@node-rs/argon2';
 import nodemailer from 'nodemailer';
 import { pool, withTransaction } from '../../db/pool.js';
@@ -111,7 +112,8 @@ export async function authRoutes(app: FastifyInstance) {
           .trim()
           .min(3, 'Username must be at least 3 characters')
           .max(40, 'Username must be at most 40 characters')
-          .regex(/^[a-zA-Z0-9_]+$/, 'Username may only contain letters, numbers, underscores, and hyphens'),
+          .regex(/^[a-zA-Z0-9_]+$/, 'Username may only contain letters, numbers, underscores, and hyphens')
+          .refine((u) => !u.toLowerCase().startsWith(BOT_USERNAME_PREFIX), 'That username is reserved.'),
         email: z.string().trim().email().max(255),
       })
       .parse(req.body);
@@ -318,6 +320,7 @@ export async function authRoutes(app: FastifyInstance) {
        FROM users
        WHERE LOWER(email) = LOWER($1)
          AND status = 'ACTIVE'
+         AND is_bot = FALSE
        LIMIT 1`,
       [email]
     );

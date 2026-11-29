@@ -41,7 +41,7 @@ export async function adminRoutes(app: FastifyInstance) {
     const { rows } = await pool.query(
       `SELECT id, username, email, role, status, suspended_until AS "suspendedUntil",
               max_bet_override AS "maxBetOverride", wallet_balance AS "walletBalance", created_at AS "createdAt"
-       FROM users ORDER BY created_at DESC LIMIT 200`
+       FROM users WHERE is_bot = FALSE ORDER BY created_at DESC LIMIT 200`
     );
     return rows;
   });
@@ -291,7 +291,7 @@ export async function adminRoutes(app: FastifyInstance) {
       }>(
         `SELECT id, username, email, status, wallet_balance
          FROM users
-         WHERE username ILIKE $1 ESCAPE '\\'
+         WHERE username ILIKE $1 ESCAPE '\\' AND is_bot = FALSE
          ORDER BY username ASC
          LIMIT 25`,
         [`%${escaped}%`]

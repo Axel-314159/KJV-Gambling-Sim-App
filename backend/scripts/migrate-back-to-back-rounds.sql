@@ -1,32 +1,67 @@
--- One-off migration: daily REGISTRATION_OPEN -> BETTING_OPEN rounds  ==>  back-to-back queued rounds.
--- Fresh databases get this schema from setup-db-staging.sh; run this only against an existing DB:
+-- Migration: daily REGISTRATION_OPEN -> BETTING_OPEN rounds  ==>  back-to-back queued rounds,
+-- queued bet slips, house bot players, and users-table default fixes.
+--
+-- Takes a database created by the previous setup-db-staging.sh to the current schema. Fresh databases
+-- get the same schema directly from setup-db-staging.sh. Safe to re-run: on an already-migrated
+-- database it changes nothing. Tolerates hand-edited databases (e.g. rounds_per_day already added,
+-- duplicate rounds status checks).
+--
+-- Usage (stop the backend first so the scheduler doesn't tick mid-migration):
 --   PGPASSWORD=... psql -h 127.0.0.1 -U kjv_game_dev_user -d kjv_game_dev -v ON_ERROR_STOP=1 \
 --     -f backend/scripts/migrate-back-to-back-rounds.sql
--- Stop the backend first so the scheduler doesn't tick mid-migration.
 
 BEGIN;
 
--- 1. game_config: daily open/close + one-off overrides -> rounds-per-day grid
-ALTER TABLE game_config RENAME COLUMN default_open_time TO schedule_anchor_time;
--- rounds_per_day may already exist (added by hand on some DBs); same definition either way
+-- ---------------------------------------------------------------------------------------------
+-- 1. users: defaults, username length, house bot flag
+-- ---------------------------------------------------------------------------------------------
+UPDATE users SET auto_register = TRUE WHERE auto_register IS NULL;
+
+ALTER TABLE users
+    ALTER COLUMN auto_register SET DEFAULT TRUE,
+    ALTER COLUMN auto_register SET NOT NULL,
+    ALTER COLUMN initial_grant SET DEFAULT 10000,          -- Gerahs (500 Shekels)
+    ALTER COLUMN username TYPE VARCHAR(40),                -- matches signup validation
+    -- House bots top rounds up to 20 players; they have no password and cannot log in
+    ADD COLUMN IF NOT EXISTS is_bot BOOLEAN NOT NULL DEFAULT FALSE;
+
+-- ---------------------------------------------------------------------------------------------
+-- 2. game_config: daily open/close + one-off overrides  ==>  rounds-per-day grid + book defaults
+-- ---------------------------------------------------------------------------------------------
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_name = 'game_config' AND column_name = 'default_open_time')
+     AND NOT EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_name = 'game_config' AND column_name = 'schedule_anchor_time') THEN
+    ALTER TABLE game_config RENAME COLUMN default_open_time TO schedule_anchor_time;
+  END IF;
+
+  -- Book-range defaults for queued rounds: seeded once from the most recent round
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_name = 'game_config' AND column_name = 'start_book') THEN
+    ALTER TABLE game_config
+        ADD COLUMN start_book INT NOT NULL DEFAULT 1 CHECK (start_book BETWEEN 1 AND 66),
+        ADD COLUMN end_book   INT NOT NULL DEFAULT 66 CHECK (end_book BETWEEN 1 AND 66);
+    UPDATE game_config gc
+    SET start_book = r.start_book, end_book = r.end_book
+    FROM (SELECT start_book, end_book FROM rounds ORDER BY id DESC LIMIT 1) r
+    WHERE gc.id = 1;
+  END IF;
+END
+$$;
+
 ALTER TABLE game_config
     ADD COLUMN IF NOT EXISTS rounds_per_day INT NOT NULL DEFAULT 1 CHECK (rounds_per_day BETWEEN 1 AND 96),
-    ADD COLUMN start_book     INT NOT NULL DEFAULT 1 CHECK (start_book BETWEEN 1 AND 66),
-    ADD COLUMN end_book       INT NOT NULL DEFAULT 66 CHECK (end_book BETWEEN 1 AND 66),
-    DROP COLUMN default_close_time,
-    DROP COLUMN pending_next_opens_at,
-    DROP COLUMN pending_next_closes_at;
+    DROP COLUMN IF EXISTS default_close_time,
+    DROP COLUMN IF EXISTS pending_next_opens_at,
+    DROP COLUMN IF EXISTS pending_next_closes_at;
 
--- Carry the most recent round's book range forward as the default for queued rounds
-UPDATE game_config gc
-SET start_book = r.start_book, end_book = r.end_book
-FROM (SELECT start_book, end_book FROM rounds ORDER BY id DESC LIMIT 1) r
-WHERE gc.id = 1;
-
--- 2. rounds: new status set, many rounds per day, no overlapping windows among live rounds
---    (finished rounds are history; old dev-cli test rounds may overlap and that's harmless)
--- Drop every CHECK on rounds.status, whatever it is named (hand-edited DBs may have duplicates
--- such as rounds_status_check1), plus the old one-round-per-day unique key if still present.
+-- ---------------------------------------------------------------------------------------------
+-- 3. rounds: new status set, many rounds per day, no overlapping windows among live rounds
+-- ---------------------------------------------------------------------------------------------
+-- Drop every CHECK on rounds.status whatever it is named (hand-edited DBs may have duplicates
+-- such as rounds_status_check1); it is re-created below.
 DO $$
 DECLARE c RECORD;
 BEGIN
@@ -38,16 +73,15 @@ BEGIN
   END LOOP;
 END
 $$;
-ALTER TABLE rounds DROP CONSTRAINT IF EXISTS rounds_round_date_key;
--- Superseded by idx_rounds_status_opens below
-DROP INDEX IF EXISTS idx_rounds_status;
+ALTER TABLE rounds DROP CONSTRAINT IF EXISTS rounds_round_date_key;   -- many rounds per day now
+DROP INDEX IF EXISTS idx_rounds_status;                              -- superseded by idx_rounds_status_opens
 
 -- A round still in registration simply becomes the head of the queue (its registrations are kept)
 UPDATE rounds SET status = 'QUEUED' WHERE status = 'REGISTRATION_OPEN';
 
--- Stale queued rounds left over from earlier experiments are cancelled before the overlap rule goes on:
--- any whose window already ended (the scheduler would cancel these anyway), or that overlap the open
--- round or an earlier queued round. Their registrations go with them (no bets can exist on a queued round).
+-- Stale queued rounds are cancelled before the overlap rule goes on: any whose window already ended
+-- (the scheduler would cancel these anyway), or that overlap the open round or an earlier queued
+-- round. Their registrations go with them (no bets can exist on a queued round).
 UPDATE rounds q SET status = 'CANCELLED', registered_count = 0
 WHERE q.status = 'QUEUED'
   AND (
@@ -63,22 +97,39 @@ WHERE q.status = 'QUEUED'
 DELETE FROM round_registrations WHERE round_id IN (SELECT id FROM rounds WHERE status = 'CANCELLED');
 
 ALTER TABLE rounds
+    DROP COLUMN IF EXISTS registration_opens_at,
+    DROP CONSTRAINT IF EXISTS chk_round_window,
+    DROP CONSTRAINT IF EXISTS excl_round_overlap,
+    -- registered_count counts everyone incl. bots (the M in the verse cap); bot_count is the bot share,
+    -- which sits outside max_registered_players
+    ADD COLUMN IF NOT EXISTS bot_count INT NOT NULL DEFAULT 0;
+
+ALTER TABLE rounds
     ADD CONSTRAINT rounds_status_check
         CHECK (status IN ('QUEUED', 'BETTING_OPEN', 'SETTLING', 'COMPLETED', 'CANCELLED')),
-    DROP COLUMN registration_opens_at,
     ADD CONSTRAINT chk_round_window CHECK (betting_closes_at > betting_opens_at),
+    -- Finished rounds are history (old dev-cli test rounds may overlap, which is harmless)
     ADD CONSTRAINT excl_round_overlap EXCLUDE USING GIST (
         tstzrange(betting_opens_at, betting_closes_at) WITH &&
     ) WHERE (status IN ('QUEUED', 'BETTING_OPEN', 'SETTLING'));
 
 CREATE INDEX IF NOT EXISTS idx_rounds_status_opens ON rounds (status, betting_opens_at);
 
--- 3. round_registrations: how each player got their slot
+-- ---------------------------------------------------------------------------------------------
+-- 4. round_registrations: how each player got their place
+--    MANUAL: joined in-round; PRIORITY: turned away from a full round, queued for the next;
+--    SLIP: saved a queued slip; AUTO: users.auto_register; BOT: house bot
+-- ---------------------------------------------------------------------------------------------
 ALTER TABLE round_registrations
-    ADD COLUMN source VARCHAR(10) NOT NULL DEFAULT 'MANUAL'
-        CHECK (source IN ('MANUAL', 'PRIORITY', 'AUTO', 'SLIP'));
+    ADD COLUMN IF NOT EXISTS source VARCHAR(10) NOT NULL DEFAULT 'MANUAL',
+    DROP CONSTRAINT IF EXISTS round_registrations_source_check;
+ALTER TABLE round_registrations
+    ADD CONSTRAINT round_registrations_source_check
+        CHECK (source IN ('MANUAL', 'PRIORITY', 'AUTO', 'SLIP', 'BOT'));
 
--- 4. Queued bet slips for future rounds
+-- ---------------------------------------------------------------------------------------------
+-- 5. Queued bet slips for future rounds (drafts only: no Gerahs move until round start)
+-- ---------------------------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS queued_slips (
     id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     round_id       INT NOT NULL REFERENCES rounds(id) ON DELETE CASCADE,
@@ -110,5 +161,19 @@ CREATE TABLE IF NOT EXISTS queued_slip_segments (
 );
 
 CREATE INDEX IF NOT EXISTS idx_queued_slip_segments_slip ON queued_slip_segments (slip_id);
+
+-- ---------------------------------------------------------------------------------------------
+-- 6. Ledgers: bot wallet top-ups and bot winnings routed to the jackpot
+-- ---------------------------------------------------------------------------------------------
+ALTER TABLE wallet_ledger DROP CONSTRAINT IF EXISTS wallet_ledger_entry_type_check;
+ALTER TABLE wallet_ledger ADD CONSTRAINT wallet_ledger_entry_type_check
+    CHECK (entry_type IN (
+        'INITIAL_GRANT', 'SLIP_STAKE', 'SLIP_EDIT_REFUND', 'ROUND_WINNING',
+        'ROUND_NO_WINNER_REFUND', 'JACKPOT_WINNING', 'ADMIN_ADJUSTMENT', 'BOT_TOP_UP'
+    ));
+
+ALTER TABLE jackpot_ledger DROP CONSTRAINT IF EXISTS jackpot_ledger_entry_type_check;
+ALTER TABLE jackpot_ledger ADD CONSTRAINT jackpot_ledger_entry_type_check
+    CHECK (entry_type IN ('ROUND_DUST', 'JACKPOT_PAYOUT', 'ADMIN_ADJUSTMENT', 'BOT_WINNINGS'));
 
 COMMIT;
