@@ -11,7 +11,7 @@ export const MAX_ROUNDS_PER_DAY = 96;
 
 export function computeMaxVersesPerPlayer(registeredCount: number, minSegmentLength = 3): number {
   const m = Math.max(1, registeredCount);
-  const raw = Math.floor((KJV_TOTAL_VERSES * 0.1) / m);
+  const raw = Math.floor((KJV_TOTAL_VERSES * 0.15) / m);
   return Math.max(minSegmentLength, Math.min(500, raw));
 }
 
