@@ -19,7 +19,7 @@ export async function sendActivationEmail(
   email: string, 
   username: string, 
   rawToken: string,
-  initialGrantGerahs = 2000
+  initialGrantGerahs = 10000
 ) {
   const link = `${env.APP_BASE_URL}/activate?token=${rawToken}`;
   const shekels = Math.floor(initialGrantGerahs / 20);
@@ -140,7 +140,7 @@ export async function authRoutes(app: FastifyInstance) {
   });
 
   const approveBodySchema = z.object({
-    initialGrantGerahs: z.number().int().min(0).default(2000),
+    initialGrantGerahs: z.number().int().min(0).default(10000),
   });
 
   // 4. Moderator Approve User -> Generate Single-Use Password Setup Link

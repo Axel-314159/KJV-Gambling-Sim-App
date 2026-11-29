@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Lock, Unlock, Save, CheckCircle2, AlertTriangle } from 'lucide-react';
+import { Lock, Save, CheckCircle2, AlertTriangle } from 'lucide-react';
 import { apiFetch, ApiError } from '../lib/api';
 import type { AdminGameConfigResponse, UserProfile, AdminJackpotConfigResponse } from '../types/api';
 import { formatCurrency, splitGerahs, toGerahs } from '../lib/currency';
@@ -15,13 +15,6 @@ interface UserSearchResult {
   walletBalance: number;
 }
 
-
-function toLocalDatetimeInput(iso: string | null): string {
-  if (!iso) return '';
-  const d = new Date(iso);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
 
 /**
  * 
@@ -299,7 +292,7 @@ export function AdminConsole({ currentUser }: { currentUser: UserProfile }) {
         ) : (
           <div className="divide-y divide-slate-800">
             {pendingUsers.map((u) => {
-              const shekels = grantShekelsByUser[u.id] ?? 100;
+              const shekels = grantShekelsByUser[u.id] ?? 500; // 10,000 Gerahs default grant
 
               return (
                 <div key={u.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
@@ -352,12 +345,17 @@ export function AdminConsole({ currentUser }: { currentUser: UserProfile }) {
   );
 }
 
+function formatRoundLength(minutes: number): string {
+  const h = Math.floor(minutes / 60);
+  const m = Math.round(minutes % 60);
+  if (h === 0) return `${m} min`;
+  return m === 0 ? `${h} h` : `${h} h ${m} min`;
+}
+
 function RoundConfigEditor() {
   const queryClient = useQueryClient();
-  const [defaultOpenTime, setDefaultOpenTime] = useState('08:00');
-  const [defaultCloseTime, setDefaultCloseTime] = useState('20:00');
-  const [nextOpensLocal, setNextOpensLocal] = useState('');
-  const [nextClosesLocal, setNextClosesLocal] = useState('');
+  const [roundsPerDay, setRoundsPerDay] = useState(1);
+  const [scheduleAnchorTime, setScheduleAnchorTime] = useState('08:00');
   const [minSegmentLength, setMinSegmentLength] = useState(3);
   const [maxSegmentLength, setMaxSegmentLength] = useState(100);
   const [minSegments, setMinSegments] = useState(1);
@@ -381,57 +379,56 @@ function RoundConfigEditor() {
 
   useEffect(() => {
     if (!cfgData) return;
-    const { defaultConfig, activeRound } = cfgData;
-    const source = activeRound && !activeRound.isLocked ? activeRound : defaultConfig;
+    const { defaultConfig } = cfgData;
 
-    const splitMinStake = splitGerahs(source.minStakePerVerse);
-    setDefaultOpenTime(defaultConfig.defaultOpenTime);
-    setDefaultCloseTime(defaultConfig.defaultCloseTime);
-    setMinSegmentLength(source.minSegmentLength);
-    setMaxSegmentLength(source.maxSegmentLength);
-    setMinSegments(source.minSegments);
-    setMaxSegments(source.maxSegments);
-    setMaxRegisteredPlayers(source.maxRegisteredPlayers !== null ? String(source.maxRegisteredPlayers) : '');
+    const splitMinStake = splitGerahs(defaultConfig.minStakePerVerse);
+    setRoundsPerDay(defaultConfig.roundsPerDay);
+    setScheduleAnchorTime(defaultConfig.scheduleAnchorTime);
+    setMinSegmentLength(defaultConfig.minSegmentLength);
+    setMaxSegmentLength(defaultConfig.maxSegmentLength);
+    setMinSegments(defaultConfig.minSegments);
+    setMaxSegments(defaultConfig.maxSegments);
+    setMaxRegisteredPlayers(
+      defaultConfig.maxRegisteredPlayers !== null ? String(defaultConfig.maxRegisteredPlayers) : ''
+    );
     setMinStakeShekels(splitMinStake.shekels);
     setMinStakeGerahs(splitMinStake.gerahs);
-
-    if (activeRound && !activeRound.isLocked) {
-      setNextOpensLocal(toLocalDatetimeInput(activeRound.bettingOpensAt));
-      setNextClosesLocal(toLocalDatetimeInput(activeRound.bettingClosesAt));
-    } else {
-      setNextOpensLocal(toLocalDatetimeInput(defaultConfig.pendingNextOpensAt));
-      setNextClosesLocal(toLocalDatetimeInput(defaultConfig.pendingNextClosesAt));
-    }
-
-    setStartBook(activeRound?.startBook ?? 1);
-    setEndBook(activeRound?.endBook ?? 66);
+    setStartBook(defaultConfig.startBook);
+    setEndBook(defaultConfig.endBook);
   }, [cfgData]);
 
   const saveMutation = useMutation({
-    mutationFn: () =>
+    mutationFn: (confirmDiscardSlips: boolean) =>
       apiFetch<{ message: string }>('/admin/config', {
         method: 'PUT',
         body: JSON.stringify({
-          defaultOpenTime,
-          defaultCloseTime,
+          roundsPerDay: Number(roundsPerDay),
+          scheduleAnchorTime,
           minSegmentLength: Number(minSegmentLength),
           maxSegmentLength: Number(maxSegmentLength),
           minSegments: Number(minSegments),
           maxSegments: Number(maxSegments),
           maxRegisteredPlayers: maxRegisteredPlayers.trim() === '' ? null : Number(maxRegisteredPlayers),
           minStakePerVerse: Math.max(1, toGerahs(Number(minStakeShekels), Number(minStakeGerahs))),
-          nextBettingOpensAt: nextOpensLocal ? new Date(nextOpensLocal).toISOString() : null,
-          nextBettingClosesAt: nextClosesLocal ? new Date(nextClosesLocal).toISOString() : null,
           startBook,
           endBook,
+          confirmDiscardSlips,
         }),
       }),
     onSuccess: (res) => {
       setStatusMsg({ type: 'ok', text: res.message });
       queryClient.invalidateQueries({ queryKey: ['adminGameConfig'] });
       queryClient.invalidateQueries({ queryKey: ['activeRound'] });
+      queryClient.invalidateQueries({ queryKey: ['roundQueue'] });
     },
-    onError: (err: ApiError) => setStatusMsg({ type: 'err', text: err.message }),
+    onError: (err: ApiError) => {
+      // Schedule change would wipe players' saved slips: ask, then resend with confirmation
+      if (err.code === 'CONFIRM_DISCARD_SLIPS' && window.confirm(err.message)) {
+        saveMutation.mutate(true);
+        return;
+      }
+      setStatusMsg({ type: 'err', text: err.message });
+    },
   });
 
   if (isLoading) {
@@ -450,8 +447,11 @@ function RoundConfigEditor() {
     );
   }
 
-  const { activeRound } = cfgData;
-  const isLocked = activeRound?.isLocked ?? false;
+  const { activeRound, queueSummary, defaultConfig } = cfgData;
+  const fmt = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : '—');
+  const rpd = Math.min(96, Math.max(1, Math.floor(Number(roundsPerDay) || 1)));
+  const scheduleChanged =
+    rpd !== defaultConfig.roundsPerDay || scheduleAnchorTime !== defaultConfig.scheduleAnchorTime;
 
   return (
     <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-5">
@@ -459,21 +459,16 @@ function RoundConfigEditor() {
         <div>
           <h2 className="font-semibold text-lg text-amber-400">Round Rules & Schedule Configuration</h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            {isLocked
-              ? `Round #${activeRound?.id} is currently BETTING OPEN (locked). Changes saved below will apply to the NEXT round.`
-              : `Round #${activeRound?.id} is in REGISTRATION OPEN. Saving applies immediately to this upcoming round and future defaults.`}
+            {activeRound
+              ? `Round #${activeRound.id} is ${activeRound.status.replace('_', ' ')} until ${fmt(activeRound.bettingClosesAt)} and is locked. `
+              : 'No round is open right now. '}
+            Saved rules apply to all {queueSummary.queuedRounds} queued rounds and every round created after.
           </p>
         </div>
 
-        <span
-          className={`inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-full ${
-            isLocked
-              ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
-              : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-          }`}
-        >
-          {isLocked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
-          {isLocked ? 'Active Round Locked — Configuring Next Round' : 'Upcoming Round Editable'}
+        <span className="inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
+          <Lock className="w-3.5 h-3.5" />
+          {activeRound ? `Open Round #${activeRound.id} Locked` : 'No Open Round'}
         </span>
       </div>
 
@@ -493,56 +488,54 @@ function RoundConfigEditor() {
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          saveMutation.mutate();
+          saveMutation.mutate(false);
         }}
         className="space-y-4 text-sm"
       >
-        {/* Start & End Times */}
+        {/* Schedule grid + queue summary */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
           <div>
-            <label className="block text-xs text-slate-400 mb-1">
-              {isLocked ? 'Next Round Start (Local)' : 'Upcoming Round Start (Local)'}
-            </label>
+            <label className="block text-xs text-slate-400 mb-1">Rounds per Day (1–96)</label>
             <input
-              type="datetime-local"
-              value={nextOpensLocal}
-              onChange={(e) => setNextOpensLocal(e.target.value)}
-              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono"
+              type="number"
+              min={1}
+              max={96}
+              value={roundsPerDay}
+              onChange={(e) => setRoundsPerDay(Number(e.target.value))}
+              required
+              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 font-mono"
             />
+            <p className="text-[11px] text-slate-500 mt-1">Each round lasts ≈ {formatRoundLength(1440 / rpd)}</p>
           </div>
 
           <div>
-            <label className="block text-xs text-slate-400 mb-1">
-              {isLocked ? 'Next Round End (Local)' : 'Upcoming Round End (Local)'}
-            </label>
-            <input
-              type="datetime-local"
-              value={nextClosesLocal}
-              onChange={(e) => setNextClosesLocal(e.target.value)}
-              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs text-slate-400 mb-1">Default Daily Open (ET)</label>
+            <label className="block text-xs text-slate-400 mb-1">Schedule Anchor (ET)</label>
             <input
               type="time"
-              value={defaultOpenTime}
-              onChange={(e) => setDefaultOpenTime(e.target.value)}
+              value={scheduleAnchorTime}
+              onChange={(e) => setScheduleAnchorTime(e.target.value)}
               required
               className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono"
             />
+            <p className="text-[11px] text-slate-500 mt-1">A round boundary falls at this time every day</p>
           </div>
 
-          <div>
-            <label className="block text-xs text-slate-400 mb-1">Default Daily Close (ET)</label>
-            <input
-              type="time"
-              value={defaultCloseTime}
-              onChange={(e) => setDefaultCloseTime(e.target.value)}
-              required
-              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono"
-            />
+          <div className="md:col-span-2 bg-slate-950 border border-slate-800 rounded-lg p-3 text-xs text-slate-400 space-y-1">
+            <div>
+              Queue: <strong className="text-slate-200">{queueSummary.queuedRounds}</strong> rounds,{' '}
+              {fmt(queueSummary.firstOpensAt)} → {fmt(queueSummary.lastClosesAt)}
+            </div>
+            <div>
+              Saved player slips: <strong className="text-slate-200">{queueSummary.pendingSlips}</strong>
+            </div>
+            {scheduleChanged && (
+              <div className="text-amber-300">
+                Saving will rebuild the queue on the new schedule
+                {queueSummary.pendingSlips > 0
+                  ? ` and discard ${queueSummary.pendingSlips} saved slip${queueSummary.pendingSlips === 1 ? '' : 's'} (no Shekels are lost).`
+                  : '.'}
+              </div>
+            )}
           </div>
         </div>
 
@@ -658,7 +651,7 @@ function RoundConfigEditor() {
             className="inline-flex items-center gap-2 bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 font-bold px-5 py-2.5 rounded-lg transition"
           >
             <Save className="w-4 h-4" />
-            {saveMutation.isPending ? 'Saving...' : isLocked ? 'Save Config for Next Round' : 'Update Upcoming Round Config'}
+            {saveMutation.isPending ? 'Saving...' : 'Save Config for Queued Rounds'}
           </button>
         </div>
       </form>

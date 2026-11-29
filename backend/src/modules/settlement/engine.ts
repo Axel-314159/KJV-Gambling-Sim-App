@@ -1,5 +1,6 @@
 import { withTransaction } from '../../db/pool.js';
 import type { PoolClient } from 'pg';
+import { ELIGIBLE_USER_SQL } from '../rounds/slipRules.js';
 
 export interface JackpotAwardResult {
   awardedGerahs: bigint;
@@ -18,11 +19,14 @@ export interface RawBet {
 
 
 /**
- * Registers all eligible users with auto_register = TRUE for the given round,
- * respecting max_registered_players if configured. Returns the number of newly
- * auto-registered players.
+ * Fills a round's registrations at the moment it starts, up to max_registered_players.
+ * Fill order (earliest request first within each tier):
+ *   (a) PRIORITY rows — players turned away from the previous full round (already inserted)
+ *   (b) SLIP — players who saved a queued slip for this round
+ *   (c) AUTO — users with auto_register = TRUE who can afford the smallest legal slip
+ * Returns how many players each of tiers (b) and (c) added.
  */
-export async function autoRegisterEligiblePlayers(
+export async function registerPlayersAtRoundStart(
   tx: PoolClient,
   round: {
     id: number;
@@ -31,49 +35,63 @@ export async function autoRegisterEligiblePlayers(
     minSegmentLength: number;
     minSegments: number;
   }
-): Promise<number> {
-  // 1. Check current registration count and remaining capacity
-  const { rows: countRows } = await tx.query<{ count: number }>(
-    `SELECT COUNT(*)::int AS count
-     FROM round_registrations
-     WHERE round_id = $1`,
-    [round.id]
-  );
-  const currentCount = countRows[0]?.count ?? 0;
+): Promise<{ slipRegistered: number; autoRegistered: number }> {
+  const remainingSlots = async (): Promise<number | null> => {
+    if (round.maxRegisteredPlayers === null) return null;
+    const { rows } = await tx.query<{ count: number }>(
+      `SELECT COUNT(*)::int AS count FROM round_registrations WHERE round_id = $1`,
+      [round.id]
+    );
+    return Math.max(0, round.maxRegisteredPlayers - (rows[0]?.count ?? 0));
+  };
 
-  let remainingSlots: number | null = null;
-  if (round.maxRegisteredPlayers !== null) {
-    remainingSlots = Math.max(0, round.maxRegisteredPlayers - currentCount);
-    if (remainingSlots === 0) {
-      return 0;
-    }
+  // (b) Players with a pending queued slip
+  let slots = await remainingSlots();
+  let slipRegistered = 0;
+  if (slots === null || slots > 0) {
+    const { rowCount } = await tx.query(
+      `INSERT INTO round_registrations (round_id, user_id, source)
+       SELECT $1, qs.user_id, 'SLIP'
+       FROM queued_slips qs
+       JOIN users u ON u.id = qs.user_id
+       WHERE qs.round_id = $1
+         AND qs.status = 'PENDING'
+         AND ${ELIGIBLE_USER_SQL}
+         AND NOT EXISTS (
+           SELECT 1 FROM round_registrations rr WHERE rr.round_id = $1 AND rr.user_id = qs.user_id
+         )
+       ORDER BY qs.created_at ASC
+       LIMIT $2
+       ON CONFLICT (round_id, user_id) DO NOTHING`,
+      [round.id, slots]
+    );
+    slipRegistered = rowCount ?? 0;
   }
 
-  // Minimum Gerahs needed to submit the smallest legal slip in this round
-  const minRequiredBalance =
-    round.minStakePerVerse * round.minSegmentLength * round.minSegments;
+  // (c) Auto-register opt-ins who can afford the smallest legal slip
+  slots = await remainingSlots();
+  let autoRegistered = 0;
+  if (slots === null || slots > 0) {
+    const minRequiredBalance = round.minStakePerVerse * round.minSegmentLength * round.minSegments;
+    const { rowCount } = await tx.query(
+      `INSERT INTO round_registrations (round_id, user_id, source)
+       SELECT $1, u.id, 'AUTO'
+       FROM users u
+       WHERE u.auto_register = TRUE
+         AND ${ELIGIBLE_USER_SQL}
+         AND u.wallet_balance >= $2
+         AND NOT EXISTS (
+           SELECT 1 FROM round_registrations rr WHERE rr.round_id = $1 AND rr.user_id = u.id
+         )
+       ORDER BY u.created_at ASC
+       LIMIT $3
+       ON CONFLICT (round_id, user_id) DO NOTHING`,
+      [round.id, minRequiredBalance, slots]
+    );
+    autoRegistered = rowCount ?? 0;
+  }
 
-  // 2. Insert eligible active users who opted into auto_register
-  const { rowCount } = await tx.query(
-    `INSERT INTO round_registrations (round_id, user_id)
-     SELECT $1, u.id
-     FROM users u
-     WHERE u.auto_register = TRUE
-       AND u.status = 'ACTIVE'
-       AND (u.suspended_until IS NULL OR u.suspended_until <= NOW())
-       AND u.wallet_balance >= $2
-       AND NOT EXISTS (
-         SELECT 1
-         FROM round_registrations rr
-         WHERE rr.round_id = $1 AND rr.user_id = u.id
-       )
-     ORDER BY u.created_at ASC
-     LIMIT $3
-     ON CONFLICT (round_id, user_id) DO NOTHING`,
-    [round.id, minRequiredBalance, remainingSlots]
-  );
-
-  return rowCount ?? 0;
+  return { slipRegistered, autoRegistered };
 }
 
 /**
@@ -231,8 +249,8 @@ export async function settleRound(roundId: number) {
 
     /* Jackpot checking and Payout */
     const { rows: jackpotVerseIds } = await tx.query(`SELECT jackpot_start_verse_id, jackpot_end_verse_id FROM game_config WHERE id = 1`);
-    const jackpotStartId = jackpotVerseIds[0];
-    const jackpotEndId = jackpotVerseIds[1];
+    const jackpotStartId = Number(jackpotVerseIds[0]?.jackpot_start_verse_id ?? -1);
+    const jackpotEndId = Number(jackpotVerseIds[0]?.jackpot_end_verse_id ?? -1);
     
     for (const winner of winners) {
       if (
@@ -242,7 +260,7 @@ export async function settleRound(roundId: number) {
         winner.end_verse_id <= jackpotEndId
       ) {
         // Jackpot won by this player
-        const jpWin = await awardJackpot(tx, {
+        await awardJackpot(tx, {
           userId: winner.user_id,
           roundId,
           betId: winner.id

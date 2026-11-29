@@ -52,14 +52,13 @@ async function seed() {
 
       const { rows: roundRows } = await client.query(
         `INSERT INTO rounds (
-           round_date, status, registration_opens_at, betting_opens_at, betting_closes_at,
+           round_date, status, betting_opens_at, betting_closes_at,
            registered_count, max_verses_per_player, total_pot, min_stake_per_verse
          ) VALUES (
-           $1, 'COMPLETED', $2, $3, $4, 10, 500, 0, 20
+           $1, 'COMPLETED', $2, $3, 10, 500, 0, 20
          ) RETURNING id`,
         [
           dateStr,
-          new Date(date.setHours(8, 0, 0, 0)),
           new Date(date.setHours(12, 0, 0, 0)),
           new Date(date.setHours(20, 0, 0, 0)),
         ]

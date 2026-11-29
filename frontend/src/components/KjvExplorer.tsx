@@ -2,7 +2,7 @@ import { useState, useRef, useEffect } from 'react';
 import { useQuery, useMutation } from '@tanstack/react-query';
 import { Search, ChevronLeft, ChevronRight, ChevronDown, X, AlertCircle, AlertTriangle, BookOpenText } from 'lucide-react';
 import { ApiError, apiFetch } from '../lib/api';
-import type { AutoSelectRequest, KjvBookMeta, KjvVerse, ActiveRoundState, KjvSection } from '../types/api';
+import type { AutoSelectRequest, KjvBookMeta, KjvVerse, KjvSection } from '../types/api';
 
 interface KjvExplorerProps {
   isSlipLocked: boolean;
@@ -14,6 +14,9 @@ interface KjvExplorerProps {
   onAddSegment: (start: KjvVerse, end: KjvVerse) => void;
   onAutoSelect: (req: AutoSelectRequest) => void;
   isAutoSelecting: boolean;
+  /** Book pool of the round being edited (null = whole Bible). */
+  startBook: number | null;
+  endBook: number | null;
 }
 
 interface KjvExplorerMiniProps {
@@ -34,6 +37,8 @@ export function KjvExplorer({
   onAddSegment,
   onAutoSelect,
   isAutoSelecting,
+  startBook,
+  endBook,
 }: KjvExplorerProps) {
   const [selectedBookNumber, setSelectedBookNumber] = useState<number>(1);
   const [selectedChapter, setSelectedChapter] = useState<number>(1);
@@ -90,22 +95,10 @@ export function KjvExplorer({
     enabled: isSearching,
   });
 
-  const { data: state } = useQuery<ActiveRoundState>({
-    queryKey: ['roundState'],
-    queryFn: () => apiFetch<ActiveRoundState>(`/rounds/current`),
-    refetchInterval: 15_000,
-  });
-
-
-  const hasHydratedRoundState = useRef(false);
-
-  // initialize navigator from server
+  // Jump the navigator to the start of the round's book pool whenever it changes
   useEffect(() => {
-    if (state && !hasHydratedRoundState.current ) {
-      setSelectedBookNumber(state.round.startBook ?? 1);
-      hasHydratedRoundState.current = true;
-    }
-  }, [state]);
+    if (startBook) setSelectedBookNumber(startBook);
+  }, [startBook]);
 
 
   const displayedVerses = isSearching ? searchResults : chapterVerses;
@@ -128,9 +121,9 @@ export function KjvExplorer({
     stagedLength <= maxSegmentLength;
 
   const isBookIncluded = (bookNum: number) => {
-    if (state?.round.startBook && state?.round.endBook) {
-      const lower = Math.min(state?.round.startBook, state?.round.endBook);
-      const upper = Math.max(state?.round.startBook, state?.round.endBook);
+    if (startBook && endBook) {
+      const lower = Math.min(startBook, endBook);
+      const upper = Math.max(startBook, endBook);
       return (bookNum <= upper && bookNum >= lower);
     } else {
       return true;
@@ -530,8 +523,8 @@ export function KjvExplorer({
           minSegments={minSegments}
           maxSegments={maxSegments}
           isLoading={isAutoSelecting}
-          startBook={state?.round.startBook ?? 1}
-          endBook={state?.round.endBook ?? 66}
+          startBook={startBook ?? 1}
+          endBook={endBook ?? 66}
           onGenerate={(req) => {
             onAutoSelect(req);
             setShowAutoSelect(false);

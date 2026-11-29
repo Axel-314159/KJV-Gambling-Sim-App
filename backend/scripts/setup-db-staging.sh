@@ -86,8 +86,8 @@ CREATE TABLE IF NOT EXISTS users (
     wallet_balance   BIGINT NOT NULL DEFAULT 0 CHECK (wallet_balance >= 0),
     approved_by      UUID REFERENCES users(id),
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    initial_grant    BIGINT NOT NULL DEFAULT 2000 CHECK (initial_grant >= 0),
-    auto_register    BOOLEAN NOT NULL DEFAULT FALSE
+    initial_grant    BIGINT NOT NULL DEFAULT 10000 CHECK (initial_grant >= 0),
+    auto_register    BOOLEAN NOT NULL DEFAULT TRUE
 );
 
 -- 3. Active HTTP Cookie Sessions
@@ -113,31 +113,34 @@ CREATE TABLE IF NOT EXISTS account_tokens (
 -- min_stake_per_verse defaults to 20 Gerahs (1 Shekel); jackpot_balance stored in Gerahs
 CREATE TABLE IF NOT EXISTS game_config (
     id                       INT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-    default_open_time        VARCHAR(5) NOT NULL DEFAULT '08:00',
-    default_close_time       VARCHAR(5) NOT NULL DEFAULT '20:00',
+    -- Back-to-back round grid: slot boundaries are anchored to this daily ET time
+    schedule_anchor_time     VARCHAR(5) NOT NULL DEFAULT '08:00',
+    rounds_per_day           INT NOT NULL DEFAULT 1 CHECK (rounds_per_day BETWEEN 1 AND 96),
     min_segment_length       INT NOT NULL DEFAULT 3 CHECK (min_segment_length >= 1),
     max_segment_length       INT NOT NULL DEFAULT 100 CHECK (max_segment_length >= min_segment_length AND max_segment_length <= 31102),
     min_segments             INT NOT NULL DEFAULT 1 CHECK (min_segments >= 1),
     max_segments             INT NOT NULL DEFAULT 5 CHECK (max_segments >= min_segments AND max_segments <= 50),
     max_registered_players   INT CHECK (max_registered_players IS NULL OR max_registered_players >= 1),
     min_stake_per_verse      INT NOT NULL DEFAULT 20 CHECK (min_stake_per_verse >= 1),
-    jackpot_balance          BIGINT NOT NULL DEFAULT 0 CHECK (jackpot_balance >= 0),
+    start_book               INT NOT NULL DEFAULT 1 CHECK (start_book BETWEEN 1 AND 66),
+    end_book                 INT NOT NULL DEFAULT 66 CHECK (end_book BETWEEN 1 AND 66),
+    jackpot_balance         BIGINT NOT NULL DEFAULT 0 CHECK (jackpot_balance >= 0),
     jackpot_start_verse_id   INT NOT NULL DEFAULT -1,
     jackpot_end_verse_id     INT NOT NULL DEFAULT -1,
-    pending_next_opens_at    TIMESTAMPTZ,
-    pending_next_closes_at   TIMESTAMPTZ,
     updated_at               TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 INSERT INTO game_config (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
 
--- 6. Daily Rounds (Snapshotted Rules + State Machine; total_pot & min_stake_per_verse in Gerahs)
+-- 6. Back-to-Back Rounds (Snapshotted Rules + State Machine; total_pot & min_stake_per_verse in Gerahs)
+-- Lifecycle: QUEUED -> BETTING_OPEN -> SETTLING -> COMPLETED (or QUEUED -> CANCELLED if missed)
+-- Live rounds (QUEUED/BETTING_OPEN/SETTLING) may never overlap; finished rounds are history
+-- round_date is the ET calendar date of betting_opens_at (non-unique; many rounds per day)
 CREATE TABLE IF NOT EXISTS rounds (
     id                      SERIAL PRIMARY KEY,
-    round_date              DATE UNIQUE NOT NULL,
+    round_date              DATE NOT NULL,
     status                  VARCHAR(20) NOT NULL
-                            CHECK (status IN ('REGISTRATION_OPEN', 'BETTING_OPEN', 'SETTLING', 'COMPLETED')),
-    registration_opens_at   TIMESTAMPTZ NOT NULL,
+                            CHECK (status IN ('QUEUED', 'BETTING_OPEN', 'SETTLING', 'COMPLETED', 'CANCELLED')),
     betting_opens_at        TIMESTAMPTZ NOT NULL,
     betting_closes_at       TIMESTAMPTZ NOT NULL,
     registered_count        INT NOT NULL DEFAULT 0,
@@ -151,14 +154,25 @@ CREATE TABLE IF NOT EXISTS rounds (
     max_registered_players  INT,
     min_stake_per_verse     INT NOT NULL DEFAULT 20,
     start_book              INT NOT NULL DEFAULT 1,
-    end_book                INT NOT NULL DEFAULT 66
+    end_book                INT NOT NULL DEFAULT 66,
+
+    CONSTRAINT chk_round_window CHECK (betting_closes_at > betting_opens_at),
+    CONSTRAINT excl_round_overlap EXCLUDE USING GIST (
+        tstzrange(betting_opens_at, betting_closes_at) WITH &&
+    ) WHERE (status IN ('QUEUED', 'BETTING_OPEN', 'SETTLING'))
 );
+
+CREATE INDEX IF NOT EXISTS idx_rounds_status_opens ON rounds (status, betting_opens_at);
 
 -- 7. Round Registrations & 1-Edit Submission Counter
 CREATE TABLE IF NOT EXISTS round_registrations (
     round_id          INT NOT NULL REFERENCES rounds(id),
     user_id           UUID NOT NULL REFERENCES users(id),
     submission_count  SMALLINT NOT NULL DEFAULT 0 CHECK (submission_count BETWEEN 0 AND 2),
+    -- MANUAL: joined in-round; PRIORITY: turned away from a full round, queued for the next;
+    -- SLIP: registered at round start via a saved queued slip; AUTO: users.auto_register
+    source            VARCHAR(10) NOT NULL DEFAULT 'MANUAL'
+                      CHECK (source IN ('MANUAL', 'PRIORITY', 'AUTO', 'SLIP')),
     registered_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_submitted_at TIMESTAMPTZ,
     PRIMARY KEY (round_id, user_id)
@@ -190,6 +204,39 @@ CREATE TABLE IF NOT EXISTS bets (
 );
 
 CREATE INDEX IF NOT EXISTS idx_bets_round ON bets (round_id);
+
+-- 8b. Queued Bet Slips for Future Rounds (drafts only: no Gerahs move until round start)
+CREATE TABLE IF NOT EXISTS queued_slips (
+    id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    round_id       INT NOT NULL REFERENCES rounds(id) ON DELETE CASCADE,
+    user_id        UUID NOT NULL REFERENCES users(id),
+    status         VARCHAR(10) NOT NULL DEFAULT 'PENDING'
+                   CHECK (status IN ('PENDING', 'ACTIVATED', 'REJECTED')),
+    reject_reason  VARCHAR(32),
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (round_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_queued_slips_user ON queued_slips (user_id, round_id);
+
+CREATE TABLE IF NOT EXISTS queued_slip_segments (
+    id               BIGSERIAL PRIMARY KEY,
+    slip_id          UUID NOT NULL REFERENCES queued_slips(id) ON DELETE CASCADE,
+    start_verse_id   INT NOT NULL REFERENCES kjv_verses(verse_id),
+    end_verse_id     INT NOT NULL REFERENCES kjv_verses(verse_id),
+    verse_range      INT4RANGE GENERATED ALWAYS AS (int4range(start_verse_id, end_verse_id, '[]')) STORED,
+    verse_length     INT GENERATED ALWAYS AS (end_verse_id - start_verse_id + 1) STORED,
+    stake            BIGINT NOT NULL CHECK (stake > 0),
+
+    CONSTRAINT chk_queued_segment_length CHECK (end_verse_id >= start_verse_id),
+    CONSTRAINT excl_queued_self_overlap EXCLUDE USING GIST (
+        slip_id WITH =,
+        verse_range WITH &&
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_queued_slip_segments_slip ON queued_slip_segments (slip_id);
 
 -- 9. Immutable Double-Entry Player Gerah Ledger
 CREATE TABLE IF NOT EXISTS wallet_ledger (

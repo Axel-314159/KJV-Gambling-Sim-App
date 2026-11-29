@@ -99,13 +99,21 @@ export async function kjvRoutes(app: FastifyInstance) {
         customRange: z.tuple([z.number().int().min(1).max(31102), z.number().int().min(1).max(31102)]).optional(),
         segmentCount: z.number().int().min(1).max(50),
         totalLength: z.number().int().min(1).max(500),
+        /** Round whose rules to use (a queued round being drafted); defaults to the open round. */
+        roundId: z.number().int().positive().optional(),
       })
       .parse(req.body);
 
-    const { rows: roundRows } = await pool.query(
-      `SELECT min_segment_length, max_segment_length, min_segments, max_segments, min_stake_per_verse
-       FROM rounds WHERE status IN ('REGISTRATION_OPEN', 'BETTING_OPEN') ORDER BY id DESC LIMIT 1`
-    );
+    const { rows: roundRows } = body.roundId
+      ? await pool.query(
+          `SELECT min_segment_length, max_segment_length, min_segments, max_segments, min_stake_per_verse
+           FROM rounds WHERE id = $1 AND status IN ('QUEUED', 'BETTING_OPEN')`,
+          [body.roundId]
+        )
+      : await pool.query(
+          `SELECT min_segment_length, max_segment_length, min_segments, max_segments, min_stake_per_verse
+           FROM rounds WHERE status = 'BETTING_OPEN' ORDER BY betting_opens_at DESC LIMIT 1`
+        );
     const rules = roundRows[0] ?? {
       min_segment_length: 3,
       max_segment_length: 100,
