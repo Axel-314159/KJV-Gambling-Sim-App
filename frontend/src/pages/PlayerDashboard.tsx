@@ -123,7 +123,7 @@ export function PlayerDashboard({ user }: { user: UserProfile }) {
                     {entry.startLabel} - {entry.endLabel}
                   </td>
                   <td className="py-2.5 px-3 text-slate-400">
-                    {entry.score}
+                    { entry.score.toFixed(2) }
                   </td>
                 </tr>
               ))}
