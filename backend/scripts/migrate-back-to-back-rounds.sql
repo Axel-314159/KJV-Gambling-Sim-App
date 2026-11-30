@@ -163,7 +163,7 @@ CREATE TABLE IF NOT EXISTS queued_slip_segments (
 CREATE INDEX IF NOT EXISTS idx_queued_slip_segments_slip ON queued_slip_segments (slip_id);
 
 -- ---------------------------------------------------------------------------------------------
--- 6. Ledgers: bot wallet top-ups and bot winnings routed to the jackpot
+-- 6. Ledgers: bot wallet top-ups, and bot winnings beyond their stake routed to the jackpot
 -- ---------------------------------------------------------------------------------------------
 ALTER TABLE wallet_ledger DROP CONSTRAINT IF EXISTS wallet_ledger_entry_type_check;
 ALTER TABLE wallet_ledger ADD CONSTRAINT wallet_ledger_entry_type_check

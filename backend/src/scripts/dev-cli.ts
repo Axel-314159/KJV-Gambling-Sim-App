@@ -4,7 +4,7 @@ import { env } from '../config/env.js';
 import { KJV_TOTAL_VERSES } from '../config/time.js';
 import { pool, withTransaction } from '../db/pool.js';
 import { settleRound } from '../modules/settlement/engine.js';
-import { activateDueRound, fillRoundQueue } from '../jobs/scheduler.js';
+import { activateDueRound, cancelMissedRounds, fillRoundQueue } from '../jobs/scheduler.js';
 
 if (env.NODE_ENV === 'production') {
   console.error('ABORT: dev-cli.ts cannot be executed when NODE_ENV=production.');
@@ -108,6 +108,8 @@ async function cmdStartNext() {
   const open = await getOpenRound();
   if (open) await closeAndSettle(open);
 
+  // Like the scheduler: drop queued rounds whose window already passed (e.g. after downtime)
+  await cancelMissedRounds();
   await withTransaction((tx) => fillRoundQueue(tx));
   const next = await getNextQueuedRound();
   if (!next) throw new Error('No queued round found.');
