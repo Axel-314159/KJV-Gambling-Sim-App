@@ -11,7 +11,7 @@
     "cli": "tsx src/scripts/dev-cli.ts"
   },
   "keywords": [],
-  "author": "",
+  "author": "Axel-314159",
   "license": "GPL-3.0-or-later",
   "dependencies": {
     "@fastify/cookie": "^11.1.5",
@@ -26,11 +26,15 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@types/luxon": "^3.7.6",
     "@types/node": "^26.6.6",
     "@types/nodemailer": "^8.0.2",
     "@types/pg": "^8.23.1",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   },
-  "type": "module"
+  "type": "module",
+  "allowScripts": {
+    "esbuild@0.28.2": true
+  }
 }

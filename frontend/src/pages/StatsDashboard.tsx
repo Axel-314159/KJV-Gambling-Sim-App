@@ -2,6 +2,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from '../lib/api';
 import type { WeeklyStatsResponse } from '../types/api';
+import { formatCurrency, formatSignedCurrency } from '../lib/currency';
 
 export function StatsDashboard() {
   const { data: stats } = useQuery<WeeklyStatsResponse>({
@@ -16,7 +17,7 @@ export function StatsDashboard() {
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
         <h1 className="text-xl font-bold text-amber-400">Weekly Arena Report</h1>
         <p className="text-sm text-slate-400">
-          Period: {stats.weekStartDate} to {stats.weekEndDate} • Total Wagered: {stats.totalShekelsWagered.toLocaleString()} Shekels
+          Period: {stats.weekStartDate} to {stats.weekEndDate} • Total Wagered: {formatCurrency(stats.totalGerahsWagered)} Shekels
         </p>
       </div>
 
@@ -27,7 +28,7 @@ export function StatsDashboard() {
             {stats.topWinners.map((w, i) => (
               <li key={w.username} className="flex justify-between border-b border-slate-800 pb-2">
                 <span>#{i + 1} {w.username} ({w.survivingSegments} segments)</span>
-                <span className="font-mono text-emerald-400">+{w.netShekelsWon} SHK</span>
+                <span className={w.netGerahsWon >= 0 ?"font-mono text-emerald-400": "font-mono text-rose-400"}>{ formatSignedCurrency(w.netGerahsWon) }</span> 
               </li>
             ))}
           </ul>

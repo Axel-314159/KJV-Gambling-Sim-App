@@ -2,20 +2,24 @@ import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { pool, withTransaction } from '../../db/pool.js';
 import { requireRole } from '../../plugins/auth.js';
-import { processRoundLifecycleTick } from '../../jobs/scheduler.js';
+import type { PoolClient } from 'pg';
+import { processRoundLifecycleTick, rebuildRoundQueue } from '../../jobs/scheduler.js';
+import { MAX_ROUNDS_PER_DAY, MIN_ROUNDS_PER_DAY, nominalSlotMinutes } from '../../config/time.js';
 
 const configUpdateSchema = z
   .object({
-    defaultOpenTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
-    defaultCloseTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+    roundsPerDay: z.number().int().min(MIN_ROUNDS_PER_DAY).max(MAX_ROUNDS_PER_DAY),
+    scheduleAnchorTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
     minSegmentLength: z.number().int().min(1).max(31102),
     maxSegmentLength: z.number().int().min(1).max(31102),
     minSegments: z.number().int().min(1).max(50),
     maxSegments: z.number().int().min(1).max(50),
     maxRegisteredPlayers: z.number().int().min(1).nullable(),
     minStakePerVerse: z.number().int().min(1),
-    nextBettingOpensAt: z.string().datetime().nullable().optional(),
-    nextBettingClosesAt: z.string().datetime().nullable().optional(),
+    startBook: z.number().int().min(1).max(66),
+    endBook: z.number().int().min(1).max(66),
+    /** Required when a schedule change would discard players' saved queued slips. */
+    confirmDiscardSlips: z.boolean().optional(),
   })
   .refine((d) => d.minSegmentLength <= d.maxSegmentLength, {
     message: 'Min segment length cannot exceed max segment length.',
@@ -24,12 +28,20 @@ const configUpdateSchema = z
     message: 'Min segments cannot exceed max segments.',
   });
 
+
+const jackpotUpdateSchema = z
+  .object({
+    jackpotStartVerseId: z.number().int(),
+    jackpotEndVerseId: z.number().int()
+  });
+
+
 export async function adminRoutes(app: FastifyInstance) {
   app.get('/api/admin/users', { preHandler: requireRole(['ADMIN']) }, async () => {
     const { rows } = await pool.query(
       `SELECT id, username, email, role, status, suspended_until AS "suspendedUntil",
               max_bet_override AS "maxBetOverride", wallet_balance AS "walletBalance", created_at AS "createdAt"
-       FROM users ORDER BY created_at DESC LIMIT 200`
+       FROM users WHERE is_bot = FALSE ORDER BY created_at DESC LIMIT 200`
     );
     return rows;
   });
@@ -66,41 +78,45 @@ export async function adminRoutes(app: FastifyInstance) {
     return { message: 'User updated.' };
   });
 
-  // Get Default Config + Current Active Round Lock State
+  // Get schedule + rule defaults, the locked open round, and a summary of the queue
   app.get('/api/admin/config', { preHandler: requireRole(['ADMIN']) }, async () => {
     const { rows: cfgRows } = await pool.query(`SELECT * FROM game_config WHERE id = 1`);
     const cfg = cfgRows[0];
 
     const { rows: roundRows } = await pool.query(
       `SELECT id, round_date, status, betting_opens_at, betting_closes_at,
-              registered_count, min_segment_length, max_segment_length,
-              min_segments, max_segments, max_registered_players, min_stake_per_verse
+              registered_count, max_verses_per_player, min_segment_length, max_segment_length,
+              min_segments, max_segments, max_registered_players, min_stake_per_verse,
+              start_book, end_book
        FROM rounds
-       WHERE status IN ('REGISTRATION_OPEN', 'BETTING_OPEN', 'SETTLING')
-       ORDER BY id DESC LIMIT 1`
+       WHERE status IN ('BETTING_OPEN', 'SETTLING')
+       ORDER BY betting_opens_at DESC LIMIT 1`
     );
     const r = roundRows[0] ?? null;
 
+    const summary = await getQueueSummary(pool);
+
     return {
       defaultConfig: {
-        defaultOpenTime: cfg.default_open_time,
-        defaultCloseTime: cfg.default_close_time,
+        roundsPerDay: cfg.rounds_per_day,
+        scheduleAnchorTime: cfg.schedule_anchor_time,
+        roundLengthMinutes: nominalSlotMinutes(cfg.rounds_per_day),
         minSegmentLength: cfg.min_segment_length,
         maxSegmentLength: cfg.max_segment_length,
         minSegments: cfg.min_segments,
         maxSegments: cfg.max_segments,
         maxRegisteredPlayers: cfg.max_registered_players,
         minStakePerVerse: cfg.min_stake_per_verse,
-        pendingNextOpensAt: cfg.pending_next_opens_at ? new Date(cfg.pending_next_opens_at).toISOString() : null,
-        pendingNextClosesAt: cfg.pending_next_closes_at ? new Date(cfg.pending_next_closes_at).toISOString() : null,
+        startBook: cfg.start_book,
+        endBook: cfg.end_book,
       },
       activeRound: r
         ? {
             id: r.id,
             roundDate: new Date(r.round_date).toISOString().slice(0, 10),
             status: r.status,
-            isLocked: r.status !== 'REGISTRATION_OPEN',
             registeredCount: r.registered_count,
+            maxVersesPerPlayer: r.max_verses_per_player,
             bettingOpensAt: new Date(r.betting_opens_at).toISOString(),
             bettingClosesAt: new Date(r.betting_closes_at).toISOString(),
             minSegmentLength: r.min_segment_length,
@@ -109,153 +125,149 @@ export async function adminRoutes(app: FastifyInstance) {
             maxSegments: r.max_segments,
             maxRegisteredPlayers: r.max_registered_players,
             minStakePerVerse: r.min_stake_per_verse,
+            startBook: r.start_book,
+            endBook: r.end_book,
           }
         : null,
+      queueSummary: summary,
     };
   });
 
-  // Update Round Config (Applies immediately if REGISTRATION_OPEN; otherwise queues for next round)
+  // Update config. The open round stays locked; rules apply to every QUEUED round.
+  // A rounds-per-day / anchor change rebuilds the queue (discarding saved slips, after confirmation).
   app.put('/api/admin/config', { preHandler: requireRole(['ADMIN']) }, async (req, reply) => {
     const body = configUpdateSchema.parse(req.body);
 
-    if (body.nextBettingOpensAt && body.nextBettingClosesAt) {
-      if (new Date(body.nextBettingClosesAt) <= new Date(body.nextBettingOpensAt)) {
-        return reply.status(400).send({
-          code: 'INVALID_WINDOW',
-          message: 'Round end time must be after round start time.',
-        });
-      }
-    }
-
     try {
-      const appliedToCurrentRound = await withTransaction(async (tx) => {
-        const { rows: roundRows } = await tx.query(
-          `SELECT id, status, registered_count, betting_opens_at, betting_closes_at
-           FROM rounds
-           WHERE status IN ('REGISTRATION_OPEN', 'BETTING_OPEN', 'SETTLING')
-           ORDER BY id DESC LIMIT 1 FOR UPDATE`
-        );
-        const activeRound = roundRows[0];
+      const result = await withTransaction(async (tx) => {
+        const { rows: cfgRows } = await tx.query(`SELECT * FROM game_config WHERE id = 1 FOR UPDATE`);
+        const cfg = cfgRows[0];
+        const scheduleChanged =
+          cfg.rounds_per_day !== body.roundsPerDay || cfg.schedule_anchor_time !== body.scheduleAnchorTime;
 
-        if (activeRound && activeRound.status === 'REGISTRATION_OPEN') {
-          if (
-            body.maxRegisteredPlayers !== null &&
-            body.maxRegisteredPlayers < activeRound.registered_count
-          ) {
-            throw Object.assign(
-              new Error(
-                `Cannot set max players (${body.maxRegisteredPlayers}) below already registered count (${activeRound.registered_count}).`
-              ),
-              { statusCode: 400, code: 'BELOW_CURRENT_REGISTRATIONS' }
-            );
-          }
-
-          const opensAt = body.nextBettingOpensAt
-            ? new Date(body.nextBettingOpensAt)
-            : new Date(activeRound.betting_opens_at);
-          const closesAt = body.nextBettingClosesAt
-            ? new Date(body.nextBettingClosesAt)
-            : new Date(activeRound.betting_closes_at);
-
-          if (closesAt <= opensAt) {
-            throw Object.assign(new Error('Round end time must be after round start time.'), {
-              statusCode: 400,
-              code: 'INVALID_WINDOW',
-            });
-          }
-
-          // Update both default template and the currently REGISTRATION_OPEN round
-          await tx.query(
-            `UPDATE game_config
-             SET default_open_time = $1, default_close_time = $2,
-                 min_segment_length = $3, max_segment_length = $4,
-                 min_segments = $5, max_segments = $6,
-                 max_registered_players = $7, min_stake_per_verse = $8,
-                 pending_next_opens_at = NULL, pending_next_closes_at = NULL,
-                 updated_at = NOW()
-             WHERE id = 1`,
-            [
-              body.defaultOpenTime,
-              body.defaultCloseTime,
-              body.minSegmentLength,
-              body.maxSegmentLength,
-              body.minSegments,
-              body.maxSegments,
-              body.maxRegisteredPlayers,
-              body.minStakePerVerse,
-            ]
+        const summary = await getQueueSummary(tx);
+        if (scheduleChanged && summary.pendingSlips > 0 && !body.confirmDiscardSlips) {
+          throw Object.assign(
+            new Error(
+              `Changing the schedule rebuilds the queue and discards ${summary.pendingSlips} saved slip${
+                summary.pendingSlips === 1 ? '' : 's'
+              } for queued rounds. Confirm to continue.`
+            ),
+            { statusCode: 409, code: 'CONFIRM_DISCARD_SLIPS', pendingSlips: summary.pendingSlips }
           );
-
-          await tx.query(
-            `UPDATE rounds
-             SET betting_opens_at = $1, betting_closes_at = $2,
-                 min_segment_length = $3, max_segment_length = $4,
-                 min_segments = $5, max_segments = $6,
-                 max_registered_players = $7, min_stake_per_verse = $8
-             WHERE id = $9`,
-            [
-              opensAt,
-              closesAt,
-              body.minSegmentLength,
-              body.maxSegmentLength,
-              body.minSegments,
-              body.maxSegments,
-              body.maxRegisteredPlayers,
-              body.minStakePerVerse,
-              activeRound.id,
-            ]
-          );
-
-          return true;
         }
 
-        // Current round is BETTING_OPEN (locked): save to game_config for the NEXT round
-        if (
-          activeRound &&
-          body.nextBettingOpensAt &&
-          new Date(body.nextBettingOpensAt) < new Date(activeRound.betting_closes_at)
-        ) {
+        if (body.maxRegisteredPlayers !== null && body.maxRegisteredPlayers < summary.maxQueuedRegistrations) {
           throw Object.assign(
-            new Error('Next round start time cannot be earlier than the active round end time.'),
-            { statusCode: 400, code: 'OVERLAPS_ACTIVE_ROUND' }
+            new Error(
+              `Cannot set max players (${body.maxRegisteredPlayers}) below the ${summary.maxQueuedRegistrations} priority places already reserved in a queued round.`
+            ),
+            { statusCode: 400, code: 'BELOW_CURRENT_REGISTRATIONS' }
           );
         }
 
         await tx.query(
           `UPDATE game_config
-           SET default_open_time = $1, default_close_time = $2,
+           SET rounds_per_day = $1, schedule_anchor_time = $2,
                min_segment_length = $3, max_segment_length = $4,
                min_segments = $5, max_segments = $6,
                max_registered_players = $7, min_stake_per_verse = $8,
-               pending_next_opens_at = $9, pending_next_closes_at = $10,
+               start_book = $9, end_book = $10,
                updated_at = NOW()
            WHERE id = 1`,
           [
-            body.defaultOpenTime,
-            body.defaultCloseTime,
+            body.roundsPerDay,
+            body.scheduleAnchorTime,
             body.minSegmentLength,
             body.maxSegmentLength,
             body.minSegments,
             body.maxSegments,
             body.maxRegisteredPlayers,
             body.minStakePerVerse,
-            body.nextBettingOpensAt ? new Date(body.nextBettingOpensAt) : null,
-            body.nextBettingClosesAt ? new Date(body.nextBettingClosesAt) : null,
+            body.startBook,
+            body.endBook,
           ]
         );
 
-        return false;
+        if (scheduleChanged) {
+          const rebuilt = await rebuildRoundQueue(tx);
+          return {
+            message: `Schedule updated: rebuilt ${rebuilt.rebuiltRounds} queued rounds${
+              rebuilt.discardedSlips ? `, discarding ${rebuilt.discardedSlips} saved slips` : ''
+            }. The open round is unchanged.`,
+          };
+        }
+
+        const { rowCount } = await tx.query(
+          `UPDATE rounds
+           SET min_segment_length = $1, max_segment_length = $2,
+               min_segments = $3, max_segments = $4,
+               max_registered_players = $5, min_stake_per_verse = $6,
+               start_book = $7, end_book = $8
+           WHERE status = 'QUEUED'`,
+          [
+            body.minSegmentLength,
+            body.maxSegmentLength,
+            body.minSegments,
+            body.maxSegments,
+            body.maxRegisteredPlayers,
+            body.minStakePerVerse,
+            body.startBook,
+            body.endBook,
+          ]
+        );
+        return {
+          message: `Rules applied to ${rowCount ?? 0} queued rounds. The open round is unchanged. Saved slips that no longer fit the rules will be rejected when their round starts.`,
+        };
       });
 
-      // Immediately process lifecycle in case admin set bettingOpensAt to now/past
+      // Pick up any schedule effects immediately
       await processRoundLifecycleTick();
+      return result;
+    } catch (err: any) {
+      if (err.statusCode) {
+        return reply
+          .status(err.statusCode)
+          .send({ code: err.code, message: err.message, pendingSlips: err.pendingSlips });
+      }
+      throw err;
+    }
+  });
 
-      return {
-        appliedToCurrentRound,
-        message: appliedToCurrentRound
-          ? 'Updated active REGISTRATION_OPEN round and future round defaults.'
-          : 'Active round is locked; configuration saved for the next round.',
-      };
+  /* Jackpotc verse setting GET */
+  app.get('/api/admin/jackpot', { preHandler: requireRole(['ADMIN']) }, async () => {
+    const { rows: cfgRows } = await pool.query(`SELECT * FROM game_config WHERE id = 1`);
+    const cfg = cfgRows[0];
+
+    return {
+      jackpotStartVerseId: cfg.jackpot_start_verse_id,
+      jackpotEndVerseId: cfg.jackpot_end_verse_id
+    };
+  });
+
+  /* Jackpot verse setting PUT */
+  app.put('/api/admin/jackpot', { preHandler: requireRole(['ADMIN']) }, async (req, reply) => {
+    const body = jackpotUpdateSchema.parse(req.body);
+
+    if (body.jackpotStartVerseId && body.jackpotEndVerseId) {
+      if (body.jackpotStartVerseId > body.jackpotEndVerseId) {
+        return reply.status(400).send({
+          code: 'INVALID_WINDOW',
+          message: 'Jackpot end verse must be after start verse.',
+        });
+      }
+    }
+
+    try {
+      const _appliedToGameConfig = await withTransaction(async (tx) => {
+        const { rows: _roundRows } = await tx.query(
+          `UPDATE game_config
+           SET jackpot_start_verse_id = $1, jackpot_end_verse_id = $2 
+           WHERE id = 1`,
+          [body.jackpotStartVerseId, body.jackpotEndVerseId]
+        );
+      });
+
     } catch (err: any) {
       if (err.statusCode) {
         return reply.status(err.statusCode).send({ code: err.code, message: err.message });
@@ -263,4 +275,112 @@ export async function adminRoutes(app: FastifyInstance) {
       throw err;
     }
   });
+
+  // 1. Search players by username
+  app.get('/api/admin/users/search', { preHandler: requireRole(['ADMIN']) }, async (req) => {
+      const { q } = z.object({ q: z.string().trim().min(1).max(40),}).parse(req.query);
+
+      const escaped = q.replace(/[\\%_]/g, '\\$&');
+
+      const { rows } = await pool.query<{
+        id: string;
+        username: string;
+        email: string;
+        status: string;
+        wallet_balance: string;
+      }>(
+        `SELECT id, username, email, status, wallet_balance
+         FROM users
+         WHERE username ILIKE $1 ESCAPE '\\' AND is_bot = FALSE
+         ORDER BY username ASC
+         LIMIT 25`,
+        [`%${escaped}%`]
+      );
+
+      return rows.map((u) => ({
+        id: u.id,
+        username: u.username,
+        email: u.email,
+        status: u.status,
+        walletBalance: Number(u.wallet_balance),
+      }));
+    }
+  );
+
+  // 2. Grant Shekels (converted to Gerahs) to one or more selected players
+  app.post('/api/admin/users/grant-shekels', { preHandler: requireRole(['ADMIN']) }, async (req) => {
+      const { userIds, amountGerahs } = z
+        .object({
+          userIds: z.array(z.string().uuid()).min(1, 'Select at least one player.'),
+          amountGerahs: z
+            .number()
+            .int()
+            .positive('Grant amount must be at least 1 Shekel.')
+            .refine((val) => val % 20 === 0, 'Grant amount must be in whole Shekels.'),
+        })
+        .parse(req.body);
+
+      const uniqueIds = Array.from(new Set(userIds));
+
+      const updatedCount = await withTransaction(async (tx) => {
+        let count = 0;
+
+        for (const userId of uniqueIds) {
+          const { rows } = await tx.query<{ wallet_balance: string }>(
+            `UPDATE users
+             SET wallet_balance = wallet_balance + $1
+             WHERE id = $2
+             RETURNING wallet_balance`,
+            [amountGerahs, userId]
+          );
+
+          if (!rows.length) {
+            throw Object.assign(new Error(`User ${userId} not found.`), {
+              statusCode: 404,
+              code: 'USER_NOT_FOUND',
+            });
+          }
+
+          const newBalance = Number(rows[0].wallet_balance);
+
+          await tx.query(
+            `INSERT INTO wallet_ledger (user_id, entry_type, amount, balance_after)
+             VALUES ($1, 'ADMIN_ADJUSTMENT', $2, $3)`,
+            [userId, amountGerahs, newBalance]
+          );
+
+          count += 1;
+        }
+
+        return count;
+      });
+
+      const shekelsGranted = amountGerahs / 20;
+      return {
+        message: `Granted ${shekelsGranted.toLocaleString()} Shekels to ${updatedCount} player${
+          updatedCount === 1 ? '' : 's'
+        }.`,
+      };
+    }
+  );
+}
+
+async function getQueueSummary(db: PoolClient | { query: PoolClient['query'] }) {
+  const { rows } = await db.query(
+    `SELECT COUNT(*)::int AS queued_rounds,
+            MIN(betting_opens_at) AS first_opens_at,
+            MAX(betting_closes_at) AS last_closes_at,
+            COALESCE(MAX(registered_count), 0)::int AS max_queued_registrations,
+            (SELECT COUNT(*)::int FROM queued_slips qs JOIN rounds q ON q.id = qs.round_id
+              WHERE q.status = 'QUEUED' AND qs.status = 'PENDING') AS pending_slips
+     FROM rounds WHERE status = 'QUEUED'`
+  );
+  const row = rows[0];
+  return {
+    queuedRounds: row.queued_rounds as number,
+    pendingSlips: row.pending_slips as number,
+    maxQueuedRegistrations: row.max_queued_registrations as number,
+    firstOpensAt: row.first_opens_at ? new Date(row.first_opens_at).toISOString() : null,
+    lastClosesAt: row.last_closes_at ? new Date(row.last_closes_at).toISOString() : null,
+  };
 }

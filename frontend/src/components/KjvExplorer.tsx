@@ -1,8 +1,8 @@
 import { useState, useRef, useEffect } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { Search, Sparkles, ChevronLeft, ChevronRight, ChevronDown, X, AlertCircle } from 'lucide-react';
-import { apiFetch } from '../lib/api';
-import type { AutoSelectRequest, KjvBookMeta, KjvVerse } from '../types/api';
+import { useQuery, useMutation } from '@tanstack/react-query';
+import { Search, ChevronLeft, ChevronRight, ChevronDown, X, AlertCircle, AlertTriangle, BookOpenText } from 'lucide-react';
+import { ApiError, apiFetch } from '../lib/api';
+import type { AutoSelectRequest, KjvBookMeta, KjvVerse, KjvSection } from '../types/api';
 
 interface KjvExplorerProps {
   isSlipLocked: boolean;
@@ -14,7 +14,18 @@ interface KjvExplorerProps {
   onAddSegment: (start: KjvVerse, end: KjvVerse) => void;
   onAutoSelect: (req: AutoSelectRequest) => void;
   isAutoSelecting: boolean;
+  /** Book pool of the round being edited (null = whole Bible). */
+  startBook: number | null;
+  endBook: number | null;
 }
+
+interface KjvExplorerMiniProps {
+  startBook: number;
+  endBook: number;
+  onStartBookChange: (bookNumber: number) => void;
+  onEndBookChange: (bookNumber: number) => void;
+}
+
 
 export function KjvExplorer({
   isSlipLocked,
@@ -26,6 +37,8 @@ export function KjvExplorer({
   onAddSegment,
   onAutoSelect,
   isAutoSelecting,
+  startBook,
+  endBook,
 }: KjvExplorerProps) {
   const [selectedBookNumber, setSelectedBookNumber] = useState<number>(1);
   const [selectedChapter, setSelectedChapter] = useState<number>(1);
@@ -82,6 +95,12 @@ export function KjvExplorer({
     enabled: isSearching,
   });
 
+  // Jump the navigator to the start of the round's book pool whenever it changes
+  useEffect(() => {
+    if (startBook) setSelectedBookNumber(startBook);
+  }, [startBook]);
+
+
   const displayedVerses = isSearching ? searchResults : chapterVerses;
   const isLoadingVerses = isSearching ? isLoadingSearch : isLoadingChapter;
 
@@ -100,6 +119,16 @@ export function KjvExplorer({
     stagedLength !== null &&
     stagedLength >= minSegmentLength &&
     stagedLength <= maxSegmentLength;
+
+  const isBookIncluded = (bookNum: number) => {
+    if (startBook && endBook) {
+      const lower = Math.min(startBook, endBook);
+      const upper = Math.max(startBook, endBook);
+      return (bookNum <= upper && bookNum >= lower);
+    } else {
+      return true;
+    }
+  };
 
   const handleBookChange = (newBookNum: number) => {
     setSelectedBookNumber(newBookNum);
@@ -160,7 +189,7 @@ export function KjvExplorer({
           disabled={isSlipLocked}
           className="inline-flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-sm font-medium px-3 py-1.5 rounded-lg transition"
         >
-          <Sparkles className="w-4 h-4" />
+          <BookOpenText className="w-4 h-4" />
           Auto-Select Segments
         </button>
       </div>
@@ -219,11 +248,13 @@ export function KjvExplorer({
                           <button
                             key={b.bookNumber}
                             type="button"
+                            disabled={!isBookIncluded(b.bookNumber)}
                             onClick={() => handleBookChange(b.bookNumber)}
-                            className={`w-full text-left px-2.5 py-1.5 rounded text-sm transition ${
-                              b.bookNumber === selectedBookNumber
+                            className={
+                              `w-full text-left px-2.5 py-1.5 rounded text-sm transition disabled:bg-slate-800 disabled:text-slate-500 
+                              ${ b.bookNumber === selectedBookNumber
                                 ? 'bg-amber-500 text-slate-950 font-semibold'
-                                : 'text-slate-200 hover:bg-slate-800'
+                                : 'text-slate-200 hover:bg-slate-800' 
                             }`}
                           >
                             {b.bookName}
@@ -241,9 +272,11 @@ export function KjvExplorer({
                           <button
                             key={b.bookNumber}
                             type="button"
+                            disabled={!isBookIncluded(b.bookNumber)}
                             onClick={() => handleBookChange(b.bookNumber)}
-                            className={`w-full text-left px-2.5 py-1.5 rounded text-sm transition ${
-                              b.bookNumber === selectedBookNumber
+                            className={
+                              `w-full text-left px-2.5 py-1.5 rounded text-sm transition disabled:bg-slate-800 disabled:text-slate-500
+                              ${ b.bookNumber === selectedBookNumber
                                 ? 'bg-amber-500 text-slate-950 font-semibold'
                                 : 'text-slate-200 hover:bg-slate-800'
                             }`}
@@ -490,6 +523,8 @@ export function KjvExplorer({
           minSegments={minSegments}
           maxSegments={maxSegments}
           isLoading={isAutoSelecting}
+          startBook={startBook ?? 1}
+          endBook={endBook ?? 66}
           onGenerate={(req) => {
             onAutoSelect(req);
             setShowAutoSelect(false);
@@ -500,6 +535,326 @@ export function KjvExplorer({
   );
 }
 
+
+export function KjvExplorerMini({
+  startBook,
+  endBook,
+  onStartBookChange,
+  onEndBookChange,
+}: KjvExplorerMiniProps) {
+  const [_searchQuery, setSearchQuery] = useState<string>('');
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [pctOfFullText, setPctOfFullText] = useState<number>(25);
+  const [pctMargin, setPctMargin] = useState<number>(5);
+
+  // Custom dropdown state
+  const [openStartBookMenu, setStartBookOpenMenu] = useState<'BOOK' | null>(null);
+  const [openEndBookMenu, setEndBookOpenMenu] = useState<'BOOK' | null>(null);
+  const [bookFilter, setBookFilter] = useState<string>('');
+  const dropdownContainerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (dropdownContainerRef.current && !dropdownContainerRef.current.contains(e.target as Node)) {
+        setStartBookOpenMenu(null);
+        setEndBookOpenMenu(null);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  const {
+    data: books,
+    isLoading: isLoadingBooks,
+    isError: _isBooksError,
+    error: _booksError,
+  } = useQuery<KjvBookMeta[]>({
+    queryKey: ['kjvBooks'],
+    queryFn: () => apiFetch<KjvBookMeta[]>('/kjv/books'),
+    staleTime: Infinity,
+  });
+
+  const currentStartBook = books?.find((b) => b.bookNumber === startBook);
+  const currentEndBook = books?.find((b) => b.bookNumber === endBook);
+  // const isSearching = searchQuery.trim().length >= 3;
+
+  const handleStartBookChange = (newBookNum: number) => {
+    onStartBookChange(newBookNum);
+    setSearchQuery('');
+    setBookFilter('');
+    setStartBookOpenMenu(null);
+  };
+
+  const handleEndBookChange = (newBookNum: number) => {
+    onEndBookChange(newBookNum);
+    setSearchQuery('');
+    setBookFilter('');
+    setEndBookOpenMenu(null);
+  };
+
+
+  const filteredBooks = (books ?? []).filter((b) =>
+    b.bookName.toLowerCase().includes(bookFilter.trim().toLowerCase())
+  );
+  const otBooks = filteredBooks.filter((b) => b.testament === 'OLD');
+  const ntBooks = filteredBooks.filter((b) => b.testament === 'NEW');
+
+  const randSectionMutation = useMutation({
+    mutationFn: () =>
+      apiFetch<KjvSection>('/kjv/random-section', {
+        method: 'POST',
+        body: JSON.stringify({
+          fullTextPct: pctOfFullText,
+          marginPct: pctMargin
+        }),
+      }),
+    onSuccess: (sectionResp) => {
+      handleStartBookChange(sectionResp.startBook);
+      handleEndBookChange(sectionResp.endBook);
+      setFeedbackError(null);
+    },
+    onError: (err: ApiError) => setFeedbackError(err.message),
+  });
+
+  return (
+    
+    <div className="bg-slate-900  rounded-xl p-4 space-y-4">
+      <h3 className="font-semibold text-lg">Select Book Range</h3>
+
+      {/* Auto select random books to hit percentage  */}
+      <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-4">
+        
+        <div>
+          <label className="block text-xs text-slate-400 mb-1">Percentage of full text to use</label>
+          
+          <div className="relative">
+            <input
+              type="number"
+              min={0}
+              value={pctOfFullText}
+              onChange={(e) => setPctOfFullText(Number(e.target.value))}
+              required
+              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 pr-12 font-mono"
+            />
+            <span className="text-[11px] text-slate-500 absolute right-2.5 top-2.5">%</span>
+            
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-xs text-slate-400 mb-1">Allowable margin</label>
+          <div className="relative">
+            <input
+              type="number"
+              min={0}
+              value={pctMargin}
+              onChange={(e) => setPctMargin(Number(e.target.value))}
+              required
+              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 pr-12 font-mono"
+            />
+            <span className="text-[11px] text-slate-500 absolute right-2.5 top-2.5">%</span>
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-xs text-slate-400 mb-1">Run</label>
+          <button
+            type="button"
+            onClick={() => randSectionMutation.mutate() }
+            disabled={false}
+            className="w-full bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-semibold py-2 rounded-lg"
+          >
+            {false ? 'Selecting Ranges...' : 'Select a Random Range'}
+          </button>
+        </div>
+
+        {feedbackError && (
+          <div className="bg-rose-950/60 border border-rose-800 text-rose-200 px-4 py-3 rounded-lg flex items-center gap-2 text-sm">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
+            {feedbackError}
+          </div>
+        )}
+
+      </div>
+
+      {/* Book & Chapter Dropdown Bar */}
+      <div ref={dropdownContainerRef} className="grid grid-cols-2 sm:grid-cols-12 gap-2.5">
+
+        {/* Start Book selection */}
+        <div className="sm:col-span-6 relative">
+          <label className="block text-xs text-slate-400 mb-1">Start Book</label>
+          <button
+            type="button"
+            onClick={() => setStartBookOpenMenu((m) => (m === 'BOOK' ? null : 'BOOK'))}
+            className="w-full bg-slate-950 border border-slate-700 hover:border-slate-500 rounded-lg px-3 py-2 text-sm text-left flex items-center justify-between text-slate-100"
+          >
+            <span className="truncate">
+              {isLoadingBooks ? 'Loading books...' : currentStartBook?.bookName ?? 'Genesis'}
+            </span>
+            <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+          </button>
+
+          {openStartBookMenu === 'BOOK' && (
+            <div className="absolute z-30 mt-1 w-full min-w-[260px] bg-slate-900 border border-slate-700 rounded-lg shadow-2xl overflow-hidden">
+              <div className="p-2 border-b border-slate-800 bg-slate-950">
+                <input
+                  type="text"
+                  autoFocus
+                  value={bookFilter}
+                  onChange={(e) => setBookFilter(e.target.value)}
+                  placeholder="Filter books..."
+                  className="w-full bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-amber-500"
+                />
+              </div>
+
+              <div className="max-h-72 overflow-y-auto p-1.5 space-y-2 text-sm">
+                {!books?.length ? (
+                  <div className="p-3 text-xs text-slate-400 text-center">
+                    No books loaded. Ensure `npm run seed:kjv` has run.
+                  </div>
+                ) : (
+                  <>
+                    {otBooks.length > 0 && (
+                      <div>
+                        <div className="px-2 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                          Old Testament
+                        </div>
+                        {otBooks.map((b) => (
+                          <button
+                            key={b.bookNumber}
+                            type="button"
+                            onClick={() => handleStartBookChange(b.bookNumber)}
+                            className={`w-full text-left px-2.5 py-1.5 rounded text-sm transition ${
+                              b.bookNumber === startBook
+                                ? 'bg-amber-500 text-slate-950 font-semibold'
+                                : 'text-slate-200 hover:bg-slate-800'
+                            }`}
+                          >
+                            {b.bookName}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {ntBooks.length > 0 && (
+                      <div>
+                        <div className="px-2 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                          New Testament
+                        </div>
+                        {ntBooks.map((b) => (
+                          <button
+                            key={b.bookNumber}
+                            type="button"
+                            onClick={() => handleStartBookChange(b.bookNumber)}
+                            className={`w-full text-left px-2.5 py-1.5 rounded text-sm transition ${
+                              b.bookNumber === startBook
+                                ? 'bg-amber-500 text-slate-950 font-semibold'
+                                : 'text-slate-200 hover:bg-slate-800'
+                            }`}
+                          >
+                            {b.bookName}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* End Book selection */}
+        <div className="sm:col-span-6 relative">
+          <label className="block text-xs text-slate-400 mb-1">End Book</label>
+          <button
+            type="button"
+            onClick={() => setEndBookOpenMenu((m) => (m === 'BOOK' ? null : 'BOOK'))}
+            className="w-full bg-slate-950 border border-slate-700 hover:border-slate-500 rounded-lg px-3 py-2 text-sm text-left flex items-center justify-between text-slate-100"
+          >
+            <span className="truncate">
+              {isLoadingBooks ? 'Loading books...' : currentEndBook?.bookName ?? 'Genesis'}
+            </span>
+            <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+          </button>
+
+          {openEndBookMenu === 'BOOK' && (
+            <div className="absolute z-30 mt-1 w-full min-w-[260px] bg-slate-900 border border-slate-700 rounded-lg shadow-2xl overflow-hidden">
+              <div className="p-2 border-b border-slate-800 bg-slate-950">
+                <input
+                  type="text"
+                  autoFocus
+                  value={bookFilter}
+                  onChange={(e) => setBookFilter(e.target.value)}
+                  placeholder="Filter books..."
+                  className="w-full bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-amber-500"
+                />
+              </div>
+
+              <div className="max-h-72 overflow-y-auto p-1.5 space-y-2 text-sm">
+                {!books?.length ? (
+                  <div className="p-3 text-xs text-slate-400 text-center">
+                    No books loaded. Ensure `npm run seed:kjv` has run.
+                  </div>
+                ) : (
+                  <>
+                    {otBooks.length > 0 && (
+                      <div>
+                        <div className="px-2 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                          Old Testament
+                        </div>
+                        {otBooks.map((b) => (
+                          <button
+                            key={b.bookNumber}
+                            type="button"
+                            onClick={() => handleEndBookChange(b.bookNumber)}
+                            className={`w-full text-left px-2.5 py-1.5 rounded text-sm transition ${
+                              b.bookNumber === endBook
+                                ? 'bg-amber-500 text-slate-950 font-semibold'
+                                : 'text-slate-200 hover:bg-slate-800'
+                            }`}
+                          >
+                            {b.bookName}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {ntBooks.length > 0 && (
+                      <div>
+                        <div className="px-2 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                          New Testament
+                        </div>
+                        {ntBooks.map((b) => (
+                          <button
+                            key={b.bookNumber}
+                            type="button"
+                            onClick={() => handleEndBookChange(b.bookNumber)}
+                            className={`w-full text-left px-2.5 py-1.5 rounded text-sm transition ${
+                              b.bookNumber === endBook
+                                ? 'bg-amber-500 text-slate-950 font-semibold'
+                                : 'text-slate-200 hover:bg-slate-800'
+                            }`}
+                          >
+                            {b.bookName}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+    
+  );
+}
+
+
 function AutoSelectInlineForm({
   maxVerses,
   minSegmentLength,
@@ -507,6 +862,8 @@ function AutoSelectInlineForm({
   minSegments,
   maxSegments,
   isLoading,
+  startBook,
+  endBook,
   onGenerate,
 }: {
   maxVerses: number;
@@ -515,6 +872,8 @@ function AutoSelectInlineForm({
   minSegments: number;
   maxSegments: number;
   isLoading: boolean;
+  startBook: number;
+  endBook: number;
   onGenerate: (req: AutoSelectRequest) => void;
 }) {
   const [testament, setTestament] = useState<'ALL' | 'OLD' | 'NEW'>('ALL');
@@ -528,6 +887,27 @@ function AutoSelectInlineForm({
   const minAllowedTotal = segmentCount * minSegmentLength;
   const maxAllowedTotal = Math.min(segmentCount * maxSegmentLength, maxVerses);
 
+  const {
+    data: startBookMeta
+  } = useQuery<KjvBookMeta>({
+    queryKey: ['kjvBook', startBook],
+    queryFn: () =>
+      apiFetch<KjvBookMeta>(`/kjv/books/${startBook}`),
+    staleTime: Infinity,
+  });
+  
+  const {
+    data: endBookMeta
+  } = useQuery<KjvBookMeta>({
+    queryKey: ['kjvBook', endBook],
+    queryFn: () =>
+      apiFetch<KjvBookMeta>(`/kjv/books/${endBook}`),
+    staleTime: Infinity,
+  });
+  
+  const startVerseId = startBookMeta?.startVerseId;
+  const endVerseId = endBookMeta?.endVerseId;
+
   return (
     <div className="bg-slate-950 border border-indigo-500/40 rounded-lg p-4 space-y-3 text-sm">
       <h3 className="font-semibold text-indigo-300">Auto-Select Configuration</h3>
@@ -539,7 +919,7 @@ function AutoSelectInlineForm({
             onChange={(e) => setTestament(e.target.value as 'ALL' | 'OLD' | 'NEW')}
             className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1.5"
           >
-            <option value="ALL">Entire KJV</option>
+            <option value="ALL">Round Range</option>
             <option value="OLD">Old Testament</option>
             <option value="NEW">New Testament</option>
           </select>
@@ -582,6 +962,7 @@ function AutoSelectInlineForm({
         onClick={() =>
           onGenerate({
             testament: testament === 'ALL' ? undefined : testament,
+            customRange: [startVerseId ?? 1, endVerseId ?? 31102],
             segmentCount,
             totalLength,
           })

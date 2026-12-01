@@ -3,6 +3,8 @@ import { BookOpen, Coins, BarChart3, User, ShieldAlert, LogOut, LogIn, UserPlus,
 import type { UserProfile } from '../types/api';
 import { apiFetch } from '../lib/api';
 import { useQueryClient } from '@tanstack/react-query';
+import { Footer } from './Footer';
+import { formatCurrency } from '../lib/currency';
 
 export function Layout({ user }: { user: UserProfile | null }) {
   const location = useLocation();
@@ -34,7 +36,7 @@ export function Layout({ user }: { user: UserProfile | null }) {
               to="/"
               className="font-serif font-bold text-lg text-amber-400 hover:text-amber-300 tracking-wide transition"
             >
-              KJV VERSE ARENA
+              JSTW ARENA
             </Link>
             <nav className="flex items-center gap-1">
               {navItems.map(({ to, label, icon: Icon }) => {
@@ -62,7 +64,7 @@ export function Layout({ user }: { user: UserProfile | null }) {
               <div className="flex items-center gap-2 bg-slate-800 border border-slate-700 px-3 py-1.5 rounded-full">
                 <Coins className="w-4 h-4 text-amber-400" />
                 <span className="font-mono font-semibold text-amber-300">
-                  {user.walletBalance.toLocaleString()} Shekels
+                  {formatCurrency(user.walletBalance)}
                 </span>
               </div>
               <span className="text-sm text-slate-400 hidden md:inline">{user.username}</span>
@@ -98,6 +100,8 @@ export function Layout({ user }: { user: UserProfile | null }) {
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 py-6">
         <Outlet />
       </main>
+
+      <Footer />
     </div>
   );
 }

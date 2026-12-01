@@ -1,8 +1,10 @@
-import crypto from 'node:crypto';
+import crypto, { randomInt } from 'node:crypto';
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { pool } from '../../db/pool.js';
 import { requireActivePlayer } from '../../plugins/auth.js';
+import { KJV_TOTAL_VERSES } from '../../config/time.js';
+import { start } from 'node:repl';
 
 interface Interval {
   start: number;
@@ -52,6 +54,23 @@ export async function kjvRoutes(app: FastifyInstance) {
     return rows;
   });
 
+
+  // Select specific book data
+  app.get('/api/kjv/books/:bookNumber', { preHandler: requireActivePlayer }, async (req) => {
+    const params = z.object({ bookNumber: z.coerce.number().int().min(1).max(66) }).parse(req.params);
+
+    const { rows } = await pool.query(
+      `SELECT book_number AS "bookNumber", book_name AS "bookName", testament,
+              MAX(chapter) AS "chapterCount", MIN(verse_id) AS "startVerseId", MAX(verse_id) AS "endVerseId"
+       FROM kjv_verses
+       WHERE book_number = $1
+       GROUP BY book_number, book_name, testament
+       ORDER BY book_number ASC`,
+       [params.bookNumber]
+    );
+    return rows[0];
+  });
+
   app.get('/api/kjv/books/:bookNumber/chapters/:chapter', { preHandler: requireActivePlayer }, async (req) => {
     const params = z
       .object({
@@ -71,26 +90,7 @@ export async function kjvRoutes(app: FastifyInstance) {
     return rows;
   });
 
-  // 3. Auto-Select Random Non-Overlapping Segments
-  // app.post('/api/kjv/auto-select', { preHandler: requireActivePlayer }, async (req, reply) => {
-  //   const body = z
-  //     .object({
-  //       testament: z.enum(['OLD', 'NEW']).optional(),
-  //       bookNumbers: z.array(z.number().int().min(1).max(66)).optional(),
-  //       customRange: z.tuple([z.number().int().min(1).max(31102), z.number().int().min(1).max(31102)]).optional(),
-  //       segmentCount: z.number().int().min(1).max(5),
-  //       totalLength: z.number().int().min(3).max(500),
-  //     })
-  //     .parse(req.body);
-
-  //   const { segmentCount: k, totalLength: total } = body;
-  //   if (total < k * 3 || total > k * 100) {
-  //     return reply.status(400).send({
-  //       code: 'INVALID_DIMENSIONS',
-  //       message: `Total length (${total}) cannot be split into ${k} segments of 3–100 verses.`,
-  //     });
-  //   }
-// Replace the top of app.post('/api/kjv/auto-select', ...) with:
+  
   app.post('/api/kjv/auto-select', { preHandler: requireActivePlayer }, async (req, reply) => {
     const body = z
       .object({
@@ -99,19 +99,27 @@ export async function kjvRoutes(app: FastifyInstance) {
         customRange: z.tuple([z.number().int().min(1).max(31102), z.number().int().min(1).max(31102)]).optional(),
         segmentCount: z.number().int().min(1).max(50),
         totalLength: z.number().int().min(1).max(500),
+        /** Round whose rules to use (a queued round being drafted); defaults to the open round. */
+        roundId: z.number().int().positive().optional(),
       })
       .parse(req.body);
 
-    const { rows: roundRows } = await pool.query(
-      `SELECT min_segment_length, max_segment_length, min_segments, max_segments, min_stake_per_verse
-       FROM rounds WHERE status IN ('REGISTRATION_OPEN', 'BETTING_OPEN') ORDER BY id DESC LIMIT 1`
-    );
+    const { rows: roundRows } = body.roundId
+      ? await pool.query(
+          `SELECT min_segment_length, max_segment_length, min_segments, max_segments, min_stake_per_verse
+           FROM rounds WHERE id = $1 AND status IN ('QUEUED', 'BETTING_OPEN')`,
+          [body.roundId]
+        )
+      : await pool.query(
+          `SELECT min_segment_length, max_segment_length, min_segments, max_segments, min_stake_per_verse
+           FROM rounds WHERE status = 'BETTING_OPEN' ORDER BY betting_opens_at DESC LIMIT 1`
+        );
     const rules = roundRows[0] ?? {
       min_segment_length: 3,
       max_segment_length: 100,
       min_segments: 1,
       max_segments: 5,
-      min_stake_per_verse: 1,
+      min_stake_per_verse: 20,
     };
 
     const { segmentCount: k, totalLength: total } = body;
@@ -245,4 +253,80 @@ export async function kjvRoutes(app: FastifyInstance) {
       message: 'Could not fit non-overlapping segments in that narrow range. Try broadening your filter.',
     });
   });
+
+  app.post('/api/kjv/random-section', { preHandler: requireActivePlayer }, async (req, reply) => {
+    const body = z
+      .object({
+        fullTextPct: z.number().min(0.1).max(100),
+        marginPct: z.number().min(0.1).max(100),
+      })
+      .parse(req.body);
+
+    const { rows: bookSummary } = await pool.query(
+      `SELECT
+          book_name, book_number,
+          COUNT(*) AS verses_in_book, 
+          AVG(verse_id) AS order_by,
+          MIN(verse_id) AS start_verse,
+          MAX(verse_id) AS end_verse
+      FROM kjv_verses
+      GROUP BY book_name, book_number
+      ORDER BY order_by ASC`
+    );
+
+    const textFraction  = body.fullTextPct/100.0;
+    const idealSize     = Math.round(textFraction * KJV_TOTAL_VERSES);
+    const minVerseId    = Math.floor((idealSize) / 2.0);
+    const maxVerseId    = Math.ceil(KJV_TOTAL_VERSES - (( idealSize ) / 2.0));
+
+    let actualPct = 100.0;
+    let passes = 0;
+    let startId = 0;
+    let startBookNum = 1;
+    let endId = 31102;
+    let endBookNum = 66;
+    do {
+
+      const randomVerseId = Math.floor((Math.random() * (maxVerseId - minVerseId + 1)) + minVerseId);
+      const idealStartId  = randomVerseId - Math.round(idealSize/2.0);
+      const idealEndId    = randomVerseId + Math.round(idealSize/2.0);
+      
+      // find start book end and end book start
+      const startBook = bookSummary.find((book) => book.start_verse <= idealStartId && book.end_verse >= idealStartId);
+      if ((idealStartId - startBook.start_verse) < (startBook.end_verse - idealStartId)) {
+        startId = startBook.start_verse;
+      } 
+      else {
+        startId = startBook.end_verse;
+      }
+      startBookNum = startBook.book_number;
+
+      const endBook = bookSummary.find((book) => book.start_verse <= idealEndId && book.end_verse >= idealEndId);
+      if ((idealEndId - endBook.start_verse) < (endBook.end_verse - idealEndId)) {
+        endId = endBook.start_verse;
+      } 
+      else {
+        endId = endBook.end_verse;
+      }
+      endBookNum = endBook.book_number;
+
+      actualPct = 100.0 * (endId - startId + 1) / KJV_TOTAL_VERSES;
+      passes += 1;
+    } while (actualPct > (body.fullTextPct + body.marginPct) && passes < 10);
+
+    if (actualPct <= (body.fullTextPct + body.marginPct)) {
+      return {
+        startBook: startBookNum,
+        endBook: endBookNum,
+        pctOfText: actualPct
+      };
+    } 
+    else {
+      return reply.status(400).send({
+        code: 'MARGIN_TOO_SMALL',
+        message: 'Could not find a suitable section, try increasing your margin..',
+      });
+    }
+  });
+
 }
