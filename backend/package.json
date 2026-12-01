@@ -1,6 +1,6 @@
 {
   "name": "backend",
-  "version": "0.0.0",
+  "version": "1.0.0",
   "description": "",
   "main": "index.js",
   "scripts": {
@@ -11,7 +11,7 @@
     "cli": "tsx src/scripts/dev-cli.ts"
   },
   "keywords": [],
-  "author": "",
+  "author": "Axel-314159",
   "license": "GPL-3.0-or-later",
   "dependencies": {
     "@fastify/cookie": "^11.1.5",

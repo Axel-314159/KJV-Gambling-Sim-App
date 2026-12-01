@@ -140,6 +140,7 @@ export async function statsRoutes(app: FastifyInstance) {
       `SELECT created_at, MAX(balance_after) AS balance
        FROM wallet_ledger
        WHERE user_id = $1 AND entry_type = ANY(ARRAY['ROUND_WINNING', 'INITIAL_GRANT'])
+         AND created_at >= NOW() - INTERVAL '7 days'
        GROUP BY created_at
        ORDER BY created_at ASC NULLS LAST`,
        [req.currentUser!.id]
