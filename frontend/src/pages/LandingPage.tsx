@@ -44,7 +44,7 @@ export function LandingPage({ user }: { user: UserProfile | null }) {
                   className="inline-flex items-center gap-2 bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 font-semibold px-5 py-2.5 rounded-lg transition"
                 >
                   <UserPlus className="w-4 h-4" />
-                  Request Account
+                  Need an Account?
                 </Link>
               </>
             )}
@@ -63,10 +63,10 @@ export function LandingPage({ user }: { user: UserProfile | null }) {
           {/* === PASTE YOUR "HOW IT WORKS" CONTENT HERE === */}
           <div className="text-sm text-slate-300 space-y-2.5 leading-relaxed">
             <p>
-              Each round spans the canonical King James Version from Genesis 1:1 through Revelation 22:21. Registered players select one or more continuous segments of complete verses and place a Shekel wager on each segment.
+              Each round spans a subset of the canonical King James Version from Genesis 1:1 through Revelation 22:21. Registered players select one or more continuous segments of complete verses and place a Shekel wager on each segment.
             </p>
             <p>
-              All selections remain strictly hidden until the round closes. When the round settles, any two players whose segments overlap by even a single verse collide—and both forfeit the stakes on those colliding segments.
+              All selections remain strictly hidden until the round closes. When the round settles, any players whose segments overlap by even a single verse collide—and all forfeit the stakes on those colliding segments.
             </p>
           </div>
         </section>
@@ -75,15 +75,15 @@ export function LandingPage({ user }: { user: UserProfile | null }) {
         <section className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-3">
           <div className="flex items-center gap-2.5 text-amber-400">
             <Clock className="w-5 h-5" />
-            <h2 className="text-xl font-semibold text-slate-100">Daily Schedule</h2>
+            <h2 className="text-xl font-semibold text-slate-100">Round Schedule</h2>
           </div>
           {/* === PASTE YOUR SCHEDULE DETAILS HERE === */}
           <div className="text-sm text-slate-300 space-y-2.5 leading-relaxed">
             <p>
-              <strong className="text-slate-100">Registration Window:</strong> Opens immediately after the previous round closes (default 20:00 ET) and stays open until betting begins. You must register before betting opens to participate in that day&apos;s round.
+              <strong className="text-slate-100">Rounds: </strong> Rounds occur throughout the day, back-to-back. You can register for a round as long as there are seats available. Users are automatically registered in new rounds. You can change this behaviour in your "My Ledger & History" dashboard.
             </p>
             <p>
-              <strong className="text-slate-100">Betting Window:</strong> Opens daily (default 08:00–20:00 ET). Once you submit your initial slip, you are permitted <strong>one revision</strong> before the deadline.
+              <strong className="text-slate-100">Betting:</strong> Once a round starts, your bet slip for that round is submitted. During a round, you are permitted <strong>one revision</strong> of your slip before the round ends. You can construct slips for future rounds (next 48 hrs of scheduled rounds), and edit them as much as you like until the round begins.
             </p>
           </div>
         </section>
